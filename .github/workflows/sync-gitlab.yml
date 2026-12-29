@@ -1,4 +1,4 @@
-﻿name: sync gitlab
+name: sync gitlab
 
 on:
   workflow_dispatch:

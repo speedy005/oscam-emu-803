@@ -1,4 +1,4 @@
-﻿name: Protect GitHub configuration
+name: Protect GitHub configuration
 
 on:
   pull_request:

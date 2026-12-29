@@ -1,4 +1,4 @@
-﻿name: Create OSCam EMU 803 patch
+name: Create OSCam EMU 803 patch
 
 on:
   workflow_dispatch:
@@ -126,4 +126,3 @@ jobs:
             git push origin HEAD:master
             echo "Patch successfully pushed."
           fi
-

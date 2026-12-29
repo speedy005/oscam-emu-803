@@ -1,4 +1,4 @@
-﻿name: Build OSCam EMU 803
+name: Build OSCam EMU 803
 
 on:
   workflow_dispatch:
