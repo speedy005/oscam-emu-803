@@ -1,0 +1,129 @@
+﻿name: Create OSCam EMU 803 patch
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_url:
+        description: 'Upstream OSCam Git URL (optional)'
+        required: false
+        default: ''
+      upstream_branch:
+        description: 'Upstream Branch'
+        required: false
+        default: 'master'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: create-patch
+  cancel-in-progress: false
+
+jobs:
+  create-patch:
+    runs-on: ubuntu-latest
+
+    env:
+      UPSTREAM_URL: ${{ inputs.upstream_url || vars.UPSTREAM_URL }}
+      UPSTREAM_BRANCH: ${{ inputs.upstream_branch || 'master' }}
+      TZ: Europe/Berlin
+
+    steps:
+      - name: Checkout master
+        uses: actions/checkout@v5
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout oscam-emu-patch
+        uses: actions/checkout@v5
+        with:
+          repository: speedy005/oscam-emu-patch
+          ref: master
+          token: ${{ secrets.ACTIONS_TOKEN }}
+          path: emu
+          fetch-depth: 0
+
+      - name: Fetch upstream OSCam
+        env:
+          GIT_TERMINAL_PROMPT: 0
+        run: |
+          set -euo pipefail
+
+          if [ -z "${UPSTREAM_URL}" ]; then
+            echo "::error::UPSTREAM_URL is not configured."
+            exit 1
+          fi
+
+          echo "Upstream URL: ${UPSTREAM_URL}"
+          echo "Upstream branch: ${UPSTREAM_BRANCH}"
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "${UPSTREAM_URL}"
+
+          git fetch --no-tags upstream \
+            "+refs/heads/${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}"
+
+      - name: Create patch
+        run: |
+          set -euo pipefail
+
+          if ! git merge-base --is-ancestor "upstream/${UPSTREAM_BRANCH}" HEAD; then
+            echo "::error::Upstream revision has not been merged. Manual review required."
+            exit 1
+          fi
+          VERSION="$(bash ./config.sh --oscam-version)"
+          COMMIT="$(bash ./config.sh --oscam-commit)"
+          PATCH_DATE="$(date '+%Y-%m-%d %H:%M:%S %Z (%:z)')"
+
+          PATCH_FILE="emu/oscam-emu-803.patch"
+          TEMP_PATCH="$(mktemp)"
+
+          trap 'rm -f "$TEMP_PATCH"' EXIT
+
+          {
+            printf 'patch version: %s (%s)\n' "$VERSION" "$COMMIT"
+            printf 'patch date: %s\n' "$PATCH_DATE"
+            printf '%s\n' '---'
+
+            git diff --binary --full-index \
+              "upstream/${UPSTREAM_BRANCH}" HEAD -- . \
+              ':!.github' \
+              ':!.gitlab' \
+              ':!emu'
+          } > "$TEMP_PATCH"
+
+          if [ -f "$PATCH_FILE" ] && \
+            diff -q \
+              <(sed '/^patch date:/d' "$PATCH_FILE") \
+              <(sed '/^patch date:/d' "$TEMP_PATCH") \
+              >/dev/null; then
+
+            echo "Patch is already up to date."
+
+          else
+            cp "$TEMP_PATCH" "$PATCH_FILE"
+            echo "Patch successfully created."
+          fi
+
+          echo "OSCAM_VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Commit and push oscam-emu-803.patch
+        working-directory: emu
+        run: |
+          set -euo pipefail
+
+          git config --local user.name "oscam-emu-bot"
+          git config --local user.email "187860193+oscam-emu-bot@users.noreply.github.com"
+
+          git add oscam-emu-803.patch
+
+          if git diff --cached --quiet; then
+            echo "No patch changes to commit."
+          else
+            git commit -m "Sync patch with ${OSCAM_VERSION}"
+            git push origin HEAD:master
+            echo "Patch successfully pushed."
+          fi
+
