@@ -3,7 +3,7 @@ name: sync gitlab
 on:
   workflow_dispatch:
   schedule:
-    - cron: '7,22,37,52 * * * *'
+    - cron: '16,31,46,1 * * * *'
 
 permissions:
   contents: write
@@ -35,6 +35,7 @@ jobs:
           set -euo pipefail
           export GIT_TERMINAL_PROMPT=0
           [[ "$GITHUB_REPOSITORY" == 'speedy005/oscam-emu-803' ]]
+          emu802=https://github.com/speedy005/oscam-emu-new.git
           mirror=https://github.com/speedy005/oscam-git.git
           source_url=https://git.streamboard.info/common/oscam.git
           remote_sha() {
@@ -47,8 +48,8 @@ jobs:
           }
           match() {
             local actual
-            actual="$(remote_sha "$1" "$2")"
-            [[ -n "$3" && "$actual" == "$3" ]] || { echo "::error::Remote $2 changed or unavailable"; exit 1; }
+            actual="$(remote_sha "$1" "$2")" || { echo "::error::Cannot read $1 refs/heads/$2"; exit 1; }
+            [[ -n "$3" && "$actual" == "$3" ]] || { echo "::error::Remote $1 refs/heads/$2 changed expected=$3 actual=$actual"; exit 1; }
           }
 
           [[ "$GITHUB_REF" == refs/heads/master ]]
@@ -58,13 +59,68 @@ jobs:
             "$@"
           }
           retry_read git fetch --no-tags origin refs/heads/master:refs/remotes/origin/master refs/heads/oscam-gitlab:refs/remotes/origin/oscam-gitlab
-          retry_read git fetch --no-tags "$mirror" refs/heads/master:refs/remotes/upstream/master
           base=$(git rev-parse origin/master)
           old=$(git rev-parse origin/oscam-gitlab)
-          new=$(git rev-parse upstream/master)
           [[ "$base" == "$GITHUB_SHA" && "$(git rev-parse HEAD)" == "$base" ]]
+          # Wait only for a proven fast-forward gap. Never use Streamboard as push input.
+          previous=$old
+          for attempt in 1 2 3; do
+            retry_read git fetch --no-tags "$mirror" refs/heads/master:refs/remotes/upstream/master
+            new=$(git rev-parse upstream/master)
+            git merge-base --is-ancestor "$previous" "$new" || { echo "::error::Mirror history regressed or diverged $previous -> $new"; exit 1; }
+            previous=$new
+            source_tip=$(retry_read remote_sha "$source_url" master)
+            echo "Attempt $attempt Streamboard=$source_tip oscam-git=$new tracking=$old"
+            if [[ "$source_tip" == "$new" ]]; then
+              break
+            fi
+            if [[ "$attempt" != 3 ]]; then
+              sleep 45
+              continue
+            fi
+            retry_read git fetch --no-tags "$source_url" refs/heads/master
+            [[ "$(git rev-parse FETCH_HEAD)" == "$source_tip" ]]
+            git merge-base --is-ancestor "$old" "$new" && git merge-base --is-ancestor "$new" "$source_tip" || {
+              echo "::error::Tracking, mirror and source are not a fast-forward chain"
+              exit 1
+            }
+            match origin master "$base"
+            match origin oscam-gitlab "$old"
+            match "$mirror" master "$new"
+            match "$source_url" master "$source_tip"
+            if [[ "$GITHUB_EVENT_NAME" != schedule ]]; then
+              echo "::error::Mirror behind Streamboard. Retry after mirror synchronization."
+              exit 1
+            fi
+            echo "::warning::Deferred until next scheduled check. Mirror $new behind Streamboard $source_tip"
+            echo "Deferred. No tracking or PR update. Mirror $new behind Streamboard $source_tip" >> "$GITHUB_STEP_SUMMARY"
+            echo "deferred=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          done
           match "$source_url" master "$new"
           match "$mirror" master "$new"
+          # Require 802 tracking to have reached this exact verified mirror tip.
+          for attempt in 1 2 3; do
+            first=$(retry_read remote_sha "$emu802" oscam-gitlab)
+            if [[ "$first" == "$new" ]]; then
+              break
+            fi
+            git merge-base --is-ancestor "$first" "$new" || { echo "::error::Unexpected 802 tracking $first expected $new"; exit 1; }
+            if [[ "$attempt" != 3 ]]; then
+              sleep 30
+              continue
+            fi
+            match "$mirror" master "$new"
+            match "$source_url" master "$new"
+            match origin master "$base"
+            match origin oscam-gitlab "$old"
+            match "$emu802" oscam-gitlab "$first"
+            [[ "$GITHUB_EVENT_NAME" == schedule ]] || { echo "::error::802 tracking not ready"; exit 1; }
+            echo "::warning::Deferred until 802 tracking reaches $new. Current $first"
+            echo "Deferred. Waiting for 802 tracking $first to reach $new" >> "$GITHUB_STEP_SUMMARY"
+            echo "deferred=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          done
           if [[ "$old" != "$new" ]]; then
             git merge-base --is-ancestor "$old" "$new" || { echo '::error::History diverged'; exit 1; }
             git diff --quiet "$old" "$new" -- .github .gitmodules .gitattributes || { echo '::error::Protected files changed'; exit 1; }
@@ -76,6 +132,7 @@ jobs:
             match origin oscam-gitlab "$old"
             match "$mirror" master "$new"
             match "$source_url" master "$new"
+            match "$emu802" oscam-gitlab "$new"
             git push origin "$new:refs/heads/oscam-gitlab"
           fi
           match origin oscam-gitlab "$new"
@@ -83,6 +140,7 @@ jobs:
           echo "upstream=$new" >> "$GITHUB_OUTPUT"
 
       - name: Reconcile review request
+        if: steps.tracking.outputs.deferred != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -93,6 +151,7 @@ jobs:
           set -euo pipefail
           export GIT_TERMINAL_PROMPT=0
           [[ "$GITHUB_REPOSITORY" == 'speedy005/oscam-emu-803' ]]
+          emu802=https://github.com/speedy005/oscam-emu-new.git
           mirror=https://github.com/speedy005/oscam-git.git
           source_url=https://git.streamboard.info/common/oscam.git
           remote_sha() {
@@ -105,12 +164,13 @@ jobs:
           }
           match() {
             local actual
-            actual="$(remote_sha "$1" "$2")"
-            [[ -n "$3" && "$actual" == "$3" ]] || { echo "::error::Remote $2 changed or unavailable"; exit 1; }
+            actual="$(remote_sha "$1" "$2")" || { echo "::error::Cannot read $1 refs/heads/$2"; exit 1; }
+            [[ -n "$3" && "$actual" == "$3" ]] || { echo "::error::Remote $1 refs/heads/$2 changed expected=$3 actual=$actual"; exit 1; }
           }
 
           [[ "$GITHUB_REF" == refs/heads/master && "$TIP" =~ ^[0-9a-f]{40}$ ]]
           check_refs() {
+            match "$emu802" oscam-gitlab "$TIP"
             match origin master "$GITHUB_SHA"
             match origin oscam-gitlab "$TIP"
             match "$mirror" master "$TIP"
