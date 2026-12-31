@@ -1,6 +1,16 @@
 name: Build OSCam EMU 803
 
 on:
+  push:
+    branches:
+      - master
+    paths-ignore:
+      - '.github/**'
+  pull_request:
+    branches:
+      - master
+    paths-ignore:
+      - '.github/**'
   workflow_dispatch:
 
 permissions:
