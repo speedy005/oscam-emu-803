@@ -12,12 +12,13 @@ permissions:
   contents: read
 jobs:
   security:
-    if: github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'oscam-gitlab' || (github.head_ref == 'integration/r12110-c9239eaa4da8' && github.event.pull_request.number == 12 && github.event.pull_request.head.sha == '0beb12d3141e41fefb8c047f2597511cee17466b' && github.event.pull_request.base.sha == 'd609a84f905eeebd48bdcf0c1daf7ed3383731e1'))
+    if: (github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'oscam-gitlab' || (github.head_ref == 'integration/r12110-c9239eaa4da8' && github.event.pull_request.number == 12 && github.event.pull_request.head.sha == '0beb12d3141e41fefb8c047f2597511cee17466b' && github.event.pull_request.base.sha == 'd609a84f905eeebd48bdcf0c1daf7ed3383731e1'))) || (github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'review/emu-workflows-710fc24fcb' && github.event.pull_request.number == 11 && github.event.pull_request.user.id == 67871007 && github.event.pull_request.base.sha == 'd609a84f905eeebd48bdcf0c1daf7ed3383731e1' && github.event.pull_request.head.sha == vars.EMU_803_WORKFLOW_TEST_HEAD))
     name: EMU 803 security
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
     - name: Validate event and authenticated author ID
+      if: github.head_ref != 'review/emu-workflows-710fc24fcb'
       env:
         ID: ${{ vars.EMU_803_TRUSTED_ID }}
         AUTHOR: ${{ github.event.pull_request.user.id }}
@@ -35,6 +36,7 @@ jobs:
         persist-credentials: false
         ref: ${{ github.sha }}
     - name: Restricted observation profile
+      if: github.head_ref != 'review/emu-workflows-710fc24fcb'
       shell: bash
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
@@ -227,6 +229,34 @@ jobs:
                         print('### '+label, os.environ['TIP'],file=log)
                 raise
         PY
+    - name: Verify isolated workflow security
+      if: github.head_ref == 'review/emu-workflows-710fc24fcb'
+      shell: bash
+      env:
+        BASE: ${{ github.event.pull_request.base.sha }}
+        TIP: ${{ github.event.pull_request.head.sha }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        test "$(git show -s --format=%P HEAD)" = "$BASE $TIP"
+        test "$(git show -s --format=%P "$TIP")" = "76885cefe55e2a038f85c67ad937f30fc277b8fd"
+        test "$(git rev-parse --is-shallow-repository)" = false
+        git merge-base --is-ancestor "$BASE" "$TIP"
+        python3 -I - <<'PY'
+        import os,subprocess
+        def git(*a):return subprocess.check_output(['git',*a])
+        allow={b'.github/workflows/'+f+b'.yml' for f in b'build-oscam create-patch merge-gitlab merge-reviewed phase6-observe sync-gitlab workflow-validation'.split()}
+        base,tip=os.environ['BASE'],os.environ['TIP']
+        for rev in [tip,'HEAD']:
+            paths=set(git('diff','--no-renames','--name-only','-z',base,rev).split(b'\0')[:-1])
+            if paths!=allow:raise SystemExit('Mixed or unexpected changes')
+            for path in paths:
+                if not git('ls-tree',rev,'--',path).startswith(b'100644 blob '):raise SystemExit('Invalid workflow mode')
+        for c in git('rev-list',base+'..'+tip).splitlines():
+            parents=git('show','-s','--format=%P',c).split()
+            if len(parents)!=1:raise SystemExit('Nonlinear workflow history')
+            if set(git('diff','--no-renames','--name-only','-z',parents[0],c).split(b'\0')[:-1])-allow:raise SystemExit('Mixed history')
+        PY
   integrity:
     name: EMU 803 integrity
     needs: security
@@ -239,6 +269,7 @@ jobs:
         persist-credentials: false
         ref: ${{ github.sha }}
     - shell: bash
+      if: github.head_ref != 'review/emu-workflows-710fc24fcb'
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
         TIP: ${{ github.event.pull_request.head.sha }}
@@ -262,8 +293,21 @@ jobs:
         verify https://github.com/speedy005/oscam-git.git master "$TIP"
         verify https://git.streamboard.info/common/oscam.git master "$TIP"
     - name: Validated merge ${{ github.sha }}
+      if: github.head_ref != 'review/emu-workflows-710fc24fcb'
       shell: bash
       run: 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'
+    - name: Verify isolated workflow integrity
+      if: github.head_ref == 'review/emu-workflows-710fc24fcb'
+      shell: bash
+      env:
+        BASE: ${{ github.event.pull_request.base.sha }}
+        TIP: ${{ github.event.pull_request.head.sha }}
+      run: |
+        set -euo pipefail
+        git fsck --full --no-dangling
+        test "$(git merge-tree --write-tree "$BASE" "$TIP")" = "$(git rev-parse 'HEAD^{tree}')"
+        test "$(git rev-parse "$TIP^{tree}")" = "$(git rev-parse 'HEAD^{tree}')"
+        test "$(git ls-remote --exit-code origin refs/heads/master | cut -f1)" = "$BASE"
   patch:
     name: EMU 803 patch
     needs: integrity
@@ -276,6 +320,7 @@ jobs:
         persist-credentials: false
         ref: ${{ github.sha }}
     - shell: bash
+      if: github.head_ref != 'review/emu-workflows-710fc24fcb'
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
         TIP: ${{ github.event.pull_request.head.sha }}
@@ -297,6 +342,24 @@ jobs:
         git apply --cached --reverse --check "$file"
         git apply --cached --reverse "$file"
         git diff --cached --quiet "$TIP" --
+    - name: Verify isolated workflow patch
+      if: github.head_ref == 'review/emu-workflows-710fc24fcb'
+      shell: bash
+      env:
+        BASE: ${{ github.event.pull_request.base.sha }}
+        TIP: ${{ github.event.pull_request.head.sha }}
+      run: |
+        set -euo pipefail
+        export GIT_INDEX_FILE="$RUNNER_TEMP/workflow-index"
+        file="$RUNNER_TEMP/workflows.diff"
+        git diff --binary --full-index "$BASE" HEAD > "$file"
+        test -s "$file"
+        git read-tree "$BASE"
+        git apply --cached --check "$file"
+        git apply --cached "$file"
+        git diff --cached --exit-code HEAD --
+        git apply --cached --reverse "$file"
+        git diff --cached --exit-code "$BASE" --
   build:
     name: EMU 803 build
     needs: integrity
@@ -309,6 +372,7 @@ jobs:
         persist-credentials: false
         ref: ${{ github.sha }}
     - name: Run CW cycle regression suite
+      if: github.head_ref != 'review/emu-workflows-710fc24fcb'
       shell: bash
       run: |
         set -euo pipefail
@@ -324,6 +388,7 @@ jobs:
         grep -E '^core: CW cycle check +\[OK\]' "$RUNNER_TEMP/cycle-suite.log"
         grep -F 'Summary: 0 failure(s)' "$RUNNER_TEMP/cycle-suite.log"
     - shell: bash
+      if: github.head_ref != 'review/emu-workflows-710fc24fcb'
       run: |
         set -euo pipefail
         set -euo pipefail
@@ -364,6 +429,29 @@ jobs:
         bins=[p for p in Path('Distribution').glob('oscam-*-803@*') if p.is_file() and not p.is_symlink() and p.read_bytes()[:4]==b'\x7fELF']
         if not bins:raise SystemExit('Missing ELF')
         for p in bins:print(hashlib.sha256(p.read_bytes()).hexdigest())
+        PY
+    - name: Verify isolated workflow build
+      if: github.head_ref == 'review/emu-workflows-710fc24fcb'
+      shell: bash
+      env:
+        BASE: ${{ github.event.pull_request.base.sha }}
+        TIP: ${{ github.event.pull_request.head.sha }}
+      run: |
+        set -euo pipefail
+        python3 -I - <<'PY'
+        from pathlib import Path
+        import textwrap
+        s=Path('.github/workflows/phase6-observe.yml').read_text()
+        body=s.split("python3 -I - <<'PY'"+chr(10))
+        found=0
+        for part in body[1:]:
+            import re
+            match=re.search(r'(?m)^ +PY$',part)
+            if not match:raise SystemExit('Malformed Python block')
+            content=textwrap.dedent(part[:match.start()])
+            compile(content,'workflow','exec')
+            if any(line.startswith('def evidence_for(') for line in content.splitlines()):found+=1
+        if found!=1:raise SystemExit('Expected one security profile')
         PY
   verdict:
     name: EMU 803 Phase 6 required

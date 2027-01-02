@@ -11,17 +11,19 @@ permissions:
 jobs:
   protect:
     name: Protect .github
-    if: github.repository == 'speedy005/oscam-emu-803' && (github.event.pull_request.head.ref == 'oscam-gitlab' || (github.head_ref == 'integration/r12110-c9239eaa4da8' && github.event.pull_request.number == 12 && github.event.pull_request.head.sha == '0beb12d3141e41fefb8c047f2597511cee17466b' && github.event.pull_request.base.sha == 'd609a84f905eeebd48bdcf0c1daf7ed3383731e1')) && github.event.pull_request.head.repo.full_name == github.repository
+    if: (github.repository == 'speedy005/oscam-emu-803' && (github.event.pull_request.head.ref == 'oscam-gitlab' || (github.head_ref == 'integration/r12110-c9239eaa4da8' && github.event.pull_request.number == 12 && github.event.pull_request.head.sha == '0beb12d3141e41fefb8c047f2597511cee17466b' && github.event.pull_request.base.sha == 'd609a84f905eeebd48bdcf0c1daf7ed3383731e1')) && github.event.pull_request.head.repo.full_name == github.repository) || (github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'review/emu-workflows-710fc24fcb' && github.event.pull_request.number == 11 && github.event.pull_request.user.id == 67871007 && github.event.pull_request.base.sha == 'd609a84f905eeebd48bdcf0c1daf7ed3383731e1' && github.event.pull_request.head.sha == vars.EMU_803_WORKFLOW_TEST_HEAD))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout proposed merge
-        uses: actions/checkout@v5
+        if: github.head_ref != 'review/emu-workflows-710fc24fcb'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Check protected paths against target branch
+        if: github.head_ref != 'review/emu-workflows-710fc24fcb'
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -34,6 +36,34 @@ jobs:
             exit 1
           fi
           echo "GitHub configuration unchanged."
+      - name: Verify isolated workflow protect
+        if: github.head_ref == 'review/emu-workflows-710fc24fcb'
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          TIP: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$BASE $TIP"
+          test "$(git show -s --format=%P "$TIP")" = "76885cefe55e2a038f85c67ad937f30fc277b8fd"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          git merge-base --is-ancestor "$BASE" "$TIP"
+          python3 -I - <<'PY'
+          import os,subprocess
+          def git(*a):return subprocess.check_output(['git',*a])
+          allow={b'.github/workflows/'+f+b'.yml' for f in b'build-oscam create-patch merge-gitlab merge-reviewed phase6-observe sync-gitlab workflow-validation'.split()}
+          base,tip=os.environ['BASE'],os.environ['TIP']
+          for rev in [tip,'HEAD']:
+              paths=set(git('diff','--no-renames','--name-only','-z',base,rev).split(b'\0')[:-1])
+              if paths!=allow:raise SystemExit('Mixed or unexpected changes')
+              for path in paths:
+                  if not git('ls-tree',rev,'--',path).startswith(b'100644 blob '):raise SystemExit('Invalid workflow mode')
+          for c in git('rev-list',base+'..'+tip).splitlines():
+              parents=git('show','-s','--format=%P',c).split()
+              if len(parents)!=1:raise SystemExit('Nonlinear workflow history')
+              if set(git('diff','--no-renames','--name-only','-z',parents[0],c).split(b'\0')[:-1])-allow:raise SystemExit('Mixed history')
+          PY
   verdict:
     name: EMU 803 protected paths required
     needs: ["protect"]

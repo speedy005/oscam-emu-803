@@ -2,6 +2,8 @@ name: sync gitlab
 
 on:
   workflow_dispatch:
+  repository_dispatch:
+    types: [invoke-sync-gitlab]
   schedule:
     - cron: '16,31,46,1 * * * *'
 
@@ -15,6 +17,8 @@ concurrency:
 
 jobs:
   sync:
+    outputs:
+      candidate: ${{ steps.review.outputs.candidate }}
     if: github.repository == 'speedy005/oscam-emu-803' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -177,6 +181,7 @@ jobs:
           echo "upstream=$new" >> "$GITHUB_OUTPUT"
 
       - name: Reconcile review request
+        id: review
         if: steps.tracking.outputs.deferred != 'true'
         shell: bash
         env:
@@ -284,6 +289,23 @@ jobs:
           check_refs
           echo "Verified open PR #$(jq -r '.[0].number' <<<"$items") for $TIP" >> "$GITHUB_STEP_SUMMARY"
 
+          if [[ "$(jq -r '.[0].draft' <<<"$items")" == false ]]; then
+            echo "candidate=$TIP" >> "$GITHUB_OUTPUT"
+          else
+            echo "Open draft retained. Resolve any conflicts and review before merge." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Report blocked synchronization
         if: failure() && steps.tracking.outputs.blocked != 'true'
         run: echo "::error::EMU 803 sync stopped. Inspect the failed step and verify tracking and PR before retry."
+
+  integrate:
+    needs: sync
+    if: needs.sync.outputs.candidate != '' && vars.EMU_803_PHASE6B == 'APPROVED'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/merge-reviewed.yml
+    with:
+      candidate: ${{ needs.sync.outputs.candidate }}
+    secrets:
+      EMU_REVIEWED_MERGE_TOKEN: ${{ secrets.EMU_REVIEWED_MERGE_TOKEN }}

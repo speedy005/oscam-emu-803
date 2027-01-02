@@ -1,12 +1,18 @@
 name: Merge reviewed EMU 803
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '2,17,32,47 * * * *'
+  workflow_call:
+    inputs:
+      candidate:
+        required: true
+        type: string
+    secrets:
+      EMU_REVIEWED_MERGE_TOKEN:
+        required: true
 permissions:
   contents: read
 concurrency:
-  group: sync-gitlab
+  group: reviewed-emu-merge
   cancel-in-progress: false
 jobs:
   merge:
@@ -18,6 +24,7 @@ jobs:
       - name: Check protected PR and merge through GitHub
         env:
           GH_TOKEN: ${{ secrets.EMU_REVIEWED_MERGE_TOKEN }}
+          CANDIDATE: ${{ inputs.candidate }}
           PHASE6B: ${{ vars.EMU_803_PHASE6B }}
           TRUSTED: ${{ vars.EMU_803_TRUSTED_ID }}
         shell: bash
@@ -55,8 +62,8 @@ jobs:
               require(p['merge_commit_sha']==test,'Test merge changed')
 
           def jobs_ok(rows,variant,test):
-              expected={'EMU '+variant+' '+x for x in ('security','integrity','build','patch')}
-              require(len(rows)==4 and {r['name'] for r in rows}==expected,'Unexpected Phase 6A jobs')
+              expected={'EMU '+variant+' '+x for x in ('security','integrity','build','patch','Phase 6 required')}
+              require(len(rows)==len(expected) and {r['name'] for r in rows}==expected,'Unexpected Phase 6A jobs')
               require(all(r['status']=='completed' and r['conclusion']=='success' for r in rows),'Incomplete Phase 6A')
               require(any(s['name']=='Validated merge '+test and s['conclusion']=='success'
                           for j in rows if j['name'].endswith(' integrity') for s in j['steps']),'Stale evidence')
@@ -70,6 +77,8 @@ jobs:
               def ref(branch):return oid(get('git/ref/heads/'+branch)['object']['sha'])
               base=oid(os.environ['GITHUB_SHA'])
               tip=ref('oscam-gitlab')
+              if os.environ.get('CANDIDATE'):
+                  require(oid(os.environ['CANDIDATE'])==tip,'Sync candidate changed')
               prs=get('pulls?state=open&base=master&head=speedy005:oscam-gitlab')
               if not prs:
                   require(get('compare/'+base+'...'+tip)['ahead_by']==0,'Missing PR')
@@ -81,6 +90,12 @@ jobs:
               p=get(path)
               if p['draft']:
                   print('::notice::Draft requires manual review',number)
+                  return
+              if p['mergeable'] is False:
+                  print('::warning::Conflict requires resolution in PR',number)
+                  return
+              if p['mergeable'] is None or p['mergeable_state'] in ('blocked','behind','unstable'):
+                  print('::notice::Awaiting checks, current base or review for PR',number)
                   return
               test=oid(p['merge_commit_sha'])
               def freshness():
@@ -104,13 +119,25 @@ jobs:
               query='query($name:String!,$n:Int!){repository(owner:"speedy005",name:$name){pullRequest(number:$n){reviewDecision mergeStateStatus}}}'
               review=api('graphql','-f','query='+query,'-f','name='+repo.split('/')[1],'-F','n='+str(number))
               require(review['data']['repository']['pullRequest']=={'reviewDecision':'APPROVED','mergeStateStatus':'CLEAN'},'Approval missing')
-              for workflow in ['workflow-validation','build-oscam','merge-gitlab','phase6-observe']:
+              expected={
+                  'workflow-validation':{'Workflow validation','EMU '+v+' workflow validation required'},
+                  'build-oscam':{'build','EMU '+v+' ordinary build required'},
+                  'merge-gitlab':{'Protect .github','EMU '+v+' protected paths required'},
+                  'phase6-observe':{'EMU '+v+' '+k for k in ('security','integrity','patch','build','Phase 6 required')}}
+              effective=get('rules/branches/master')
+              contexts={c['context'] for rule in effective if rule['type']=='required_status_checks'
+                        and rule['parameters']['strict_required_status_checks_policy']
+                        for c in rule['parameters']['required_status_checks'] if c.get('integration_id')==15368}
+              require(set.union(*expected.values())<=contexts,'Mandatory checks changed')
+              for workflow in expected:
                   runs=get('actions/workflows/'+workflow+'.yml/runs?event=pull_request&head_sha='+tip+'&per_page=30')['workflow_runs']
                   run=next(r for r in runs if any(x['number']==number for x in r['pull_requests']))
                   require(run['head_sha']==tip and run['status']=='completed' and run['conclusion']=='success' and
                           run['path']=='.github/workflows/'+workflow+'.yml','Workflow incomplete')
                   rows=get('actions/runs/'+str(run['id'])+'/attempts/'+str(run['run_attempt'])+'/jobs?per_page=100')
                   require(0<len(rows['jobs'])==rows['total_count'] and all(j['conclusion']=='success' for j in rows['jobs']),'Job incomplete')
+                  require(len(rows['jobs'])==len(expected[workflow]) and
+                          {j['name'] for j in rows['jobs']}==expected[workflow],'Unexpected or missing job')
                   if workflow=='phase6-observe':jobs_ok(rows['jobs'],v,test)
               require(os.environ.get('PHASE6B')=='APPROVED' and os.environ.get('TRUSTED')=='67871007','Phase 6B locked')
               freshness()
