@@ -379,7 +379,14 @@ static const struct box_devices devices[BOX_COUNT] =
 static int32_t selected_box = -1;
 static int32_t selected_api = -1;
 static int32_t maxfilter = MAX_FILTER;
-static int32_t dir_fd = -1;
+// Signals only request a rescan. Locks and file I/O belong on the DVBAPI thread.
+static volatile sig_atomic_t dvbapi_scan_pending;
+
+static void dvbapi_request_scan(int signo)
+{
+	(void)signo;
+	dvbapi_scan_pending = 1;
+}
 static uint16_t last_client_proto_version = 0;
 static char *last_client_name = NULL;
 static uint32_t ca_descramblers_total = 0; // total number of available descramblers in box
@@ -4677,6 +4684,24 @@ int32_t dvbapi_parse_capmt(const uint8_t *buffer, uint32_t length, int32_t connf
 					continue;
 				}
 			}
+			else if(config_enabled(WITH_COOLAPI) || config_enabled(WITH_COOLAPI2))
+			{
+				// A recording or stream of the program started or stopped: start over with the new demuxes.
+				if(demux[i].demux_index != parameters.demux_index || demux[i].ca_mask != parameters.ca_mask)
+				{
+					if(demux[i].socket_fd == connfd)
+					{
+						demux[i].stop_descrambling = true;
+					}
+
+					// UPDATE is refused for an unknown program.
+					if(ca_pmt_list_management == CA_PMT_LIST_UPDATE)
+					{
+						ca_pmt_list_management = CA_PMT_LIST_ADD;
+					}
+					continue;
+				}
+			}
 
 			// A program update is normally signaled by either a list management:
 			// 1. UPDATE for an existing program
@@ -6752,23 +6777,34 @@ static void *dvbapi_main_local(void *cli)
 		demux[i].curindex = -1;
 	}
 
+	int32_t dir_fd = -1;
 	if(cfg.dvbapi_pmtmode != 4 && cfg.dvbapi_pmtmode != 5 && cfg.dvbapi_pmtmode != 6)
 	{
-		struct sigaction signal_action;
-		signal_action.sa_handler = event_handler;
+		struct sigaction signal_action = { 0 };
+		signal_action.sa_handler = dvbapi_request_scan;
 		sigemptyset(&signal_action.sa_mask);
 		signal_action.sa_flags = SA_RESTART;
-		sigaction(SIGRTMIN + 1, &signal_action, NULL);
-
-		dir_fd = open(TMPDIR, O_RDONLY);
+		if(sigaction(SIGRTMIN + 1, &signal_action, NULL) == 0)
+		{
+			dir_fd = open(TMPDIR, O_RDONLY);
+		}
+		if(dir_fd >= 0 && (fcntl(dir_fd, F_SETSIG, SIGRTMIN + 1) < 0 ||
+			fcntl(dir_fd, F_NOTIFY, DN_MODIFY | DN_CREATE | DN_DELETE | DN_MULTISHOT) < 0))
+		{
+			close(dir_fd);
+			dir_fd = -1;
+		}
 		if(dir_fd >= 0)
 		{
-			fcntl(dir_fd, F_SETSIG, SIGRTMIN + 1);
-			fcntl(dir_fd, F_NOTIFY, DN_MODIFY | DN_CREATE | DN_DELETE | DN_MULTISHOT);
-			event_handler(SIGRTMIN + 1);
+			dvbapi_scan_pending = 0;
+			event_handler(0);
+		}
+		else
+		{
+			cs_log("DVBAPI: directory notifications unavailable, using polling");
 		}
 	}
-	else
+	if(dir_fd < 0)
 	{
 		int32_t ret = start_thread("dvbapi event", dvbapi_event_thread, (void *) dvbapi_client, NULL, 1, 0);
 		if(ret)
@@ -6795,8 +6831,15 @@ static void *dvbapi_main_local(void *cli)
 
 	while(!exit_oscam)
 	{
+		if(dir_fd >= 0 && dvbapi_scan_pending)
+		{
+			// A notification received during the scan must trigger another pass.
+			dvbapi_scan_pending = 0;
+			event_handler(0);
+		}
 		if(pausecam) // for dbox2, STAPI or PC in standby mode don't parse any ecm/emm or try to start next filter
 		{
+			cs_sleepms(50);
 			continue;
 		}
 
@@ -7082,6 +7125,11 @@ static void *dvbapi_main_local(void *cli)
 		rc = 0;
 		while(!(listenfd == -1 && cfg.dvbapi_pmtmode == 6))
 		{
+			if(dir_fd >= 0 && dvbapi_scan_pending)
+			{
+				rc = 0;
+				break;
+			}
 			rc = poll(pfd2, pfdcount, 500);
 			if(rc < 0) // error occured while polling for fd's with fresh data
 			{
@@ -7330,6 +7378,10 @@ static void *dvbapi_main_local(void *cli)
 	for(j = 0; j < maxpfdsize; j++)
 	{
 		NULLFREE(unhandled_buf[j]);
+	}
+	if(dir_fd >= 0)
+	{
+		close(dir_fd);
 	}
 	free(mbuf);
 
