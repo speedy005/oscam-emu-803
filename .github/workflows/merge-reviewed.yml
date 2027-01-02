@@ -90,16 +90,21 @@ jobs:
                   validate(get(path),repo,base,tip,test)
               freshness()
               require([x['sha'] for x in get('git/commits/'+test)['parents']]==[base,tip],'Unexpected parents')
-              policy=get('branches/master/protection')
+              try:
+                  policy=get('branches/master/protection')
+              except subprocess.CalledProcessError:
+                  raise RuntimeError('Cannot verify classic branch protection. Rulesets alone are insufficient.') from None
+              require(isinstance(policy.get('required_status_checks'),dict),'No mandatory status checks configured')
               checks=policy['required_status_checks']
-              required={'Protect .github','build'} | {'EMU '+v+' '+k for k in ('security','integrity','patch','build')}
+              required={'Protect .github','build','Workflow validation'} | {'EMU '+v+' '+k for k in ('security','integrity','patch','build')}
+              require(policy.get('required_pull_request_reviews',{}).get('dismiss_stale_reviews') is True,'Stale reviews must be dismissed')
               require(checks['strict'] and required.issubset(checks['contexts']) and
                       policy['enforce_admins']['enabled'] and not policy['allow_force_pushes']['enabled'] and
                       policy['required_pull_request_reviews']['required_approving_review_count']>=1,'Protection incomplete')
               query='query($name:String!,$n:Int!){repository(owner:"speedy005",name:$name){pullRequest(number:$n){reviewDecision mergeStateStatus}}}'
               review=api('graphql','-f','query='+query,'-f','name='+repo.split('/')[1],'-F','n='+str(number))
               require(review['data']['repository']['pullRequest']=={'reviewDecision':'APPROVED','mergeStateStatus':'CLEAN'},'Approval missing')
-              for workflow in ['build-oscam','merge-gitlab','phase6-observe']:
+              for workflow in ['workflow-validation','build-oscam','merge-gitlab','phase6-observe']:
                   runs=get('actions/workflows/'+workflow+'.yml/runs?event=pull_request&head_sha='+tip+'&per_page=30')['workflow_runs']
                   run=next(r for r in runs if any(x['number']==number for x in r['pull_requests']))
                   require(run['head_sha']==tip and run['status']=='completed' and run['conclusion']=='success' and
