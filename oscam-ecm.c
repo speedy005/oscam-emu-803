@@ -3177,12 +3177,24 @@ void get_cw(struct s_client *client, ECM_REQUEST *er)
 	}
 
 #ifdef MODULE_NEWCAMD
-	// Set providerid for newcamd clients if none is given
-	if(!er->prid && client->ncd_server)
+	// Set providerid for newcamd clients if none is given and the ECM CAID matches a port filter
+	if(!er->prid && er->caid && client->ncd_server)
 	{
 		int32_t pi = client->port_idx;
-		if(pi >= 0 && cfg.ncd_ptab.nports && cfg.ncd_ptab.nports >= pi && cfg.ncd_ptab.ports[pi].ncd)
-			{ er->prid = cfg.ncd_ptab.ports[pi].ncd->ncd_ftab.filts[0].prids[0]; }
+		if(pi >= 0 && pi < cfg.ncd_ptab.nports && pi < CS_MAXPORTS && cfg.ncd_ptab.ports[pi].ncd)
+		{
+			NCD_FTAB *nftab = &cfg.ncd_ptab.ports[pi].ncd->ncd_ftab;
+			int32_t max_filts = (int32_t)(sizeof(nftab->filts) / sizeof(nftab->filts[0]));
+			int32_t k;
+			for(k = 0; k < nftab->nfilts && k < max_filts; k++)
+			{
+				if(nftab->filts[k].caid == er->caid && nftab->filts[k].nprids > 0)
+				{
+					er->prid = nftab->filts[k].prids[0];
+					break;
+				}
+			}
+		}
 	}
 #endif
 
@@ -3324,6 +3336,17 @@ void get_cw(struct s_client *client, ECM_REQUEST *er)
 
 				case 4:
 					// invalid (sfilter)
+#ifdef MODULE_NEWCAMD
+					// Reject an invalid server port before consulting the optional filters.
+					if(client->ncd_server && (client->port_idx < 0 ||
+					   client->port_idx >= CS_MAXPORTS ||
+					   client->port_idx >= get_module(client)->ptab.nports))
+					{
+						er->rc = E_INVALID;
+						snprintf(er->msglog, MSGLOGSIZE, "invalid server port");
+						break;
+					}
+#endif
 					if(!chk_sfilter(er, &get_module(client)->ptab))
 						{ er->rc = E_INVALID; }
 					break;
