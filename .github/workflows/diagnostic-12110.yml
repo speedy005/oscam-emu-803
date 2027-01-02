@@ -1,0 +1,215 @@
+name: Isolated r12110 EMU 803
+on:
+  push:
+    branches: ['ci/verify-12110-c9239eaa4d']
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Pinned integration, round trip, unit, concurrency and port tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          git init -q source
+          cd source
+          git fetch -q --no-tags https://github.com/speedy005/oscam-emu-803.git d609a84f905eeebd48bdcf0c1daf7ed3383731e1 19f6e70cee89bcb721ddd857b82a0be28c5c325e
+          git checkout -q --detach 19f6e70cee89bcb721ddd857b82a0be28c5c325e
+          python3 -IB - <<'PYTEST'
+          # Read-only diagnostic with fixed input commits. No remote writes.
+          import subprocess as sp, os, re, sys, pathlib as pl
+          from pathlib import Path as P
+          assert __debug__
+          k='803'
+          base='d609a84f905eeebd48bdcf0c1daf7ed3383731e1'
+          tip='19f6e70cee89bcb721ddd857b82a0be28c5c325e'
+          def git(*a,data=None):return sp.check_output(['git',*a],input=data)
+          assert git('rev-parse','HEAD').decode().strip()==tip
+          merge=sp.run(['git','merge-tree','--write-tree',base,'HEAD'],stdout=sp.PIPE)
+          assert merge.returncode==int(k=='803')
+          tree=merge.stdout.decode().splitlines()[0]
+          if k=='803':
+           assert [line.split('\t')[-1] for line in merge.stdout.decode().splitlines() if re.match('^100644 ',line)]==['reader-common.c']*3
+          if k in ("802","803"):
+           git('read-tree',tree)
+           def edit(name,old,new,path):
+            src=git('show',':'+name)
+            assert src.count(old)==1
+            blob=git('hash-object','-w','--stdin',data=src.replace(old,new)).decode().strip()
+            git('update-index','--cacheinfo','100644,'+blob+','+name)
+ 
+           if k=='803':
+            s=git('show',':reader-common.c')
+            conflict=re.findall(rb'<<<<<<< [0-9a-f]{40}\n(.*?)=======\n>>>>>>> HEAD\n',s,re.S)
+            assert conflict==[b'\tif(reader->typ == R_ECMBIN) { return; }\n\treader_nullcard(reader);\n\tATR atr;\n']
+            edit('reader-common.c',s[s.index(b'<<<<<<<'):s.index(b'>>>>>>> HEAD\n')+13],conflict[0].splitlines(True)[0],'803-conflict.diff')
+           old=b'\t\t\t\t\t// invalid (sfilter)'
+           edit('oscam-ecm.c',old,old+b'''
+          #ifdef MODULE_NEWCAMD
+          					// Reject an invalid server port before consulting the optional filters.
+          					if(client->ncd_server && (client->port_idx < 0 ||
+          					   client->port_idx >= CS_MAXPORTS ||
+          					   client->port_idx >= get_module(client)->ptab.nports))
+          					{
+          						er->rc = E_INVALID;
+          						snprintf(er->msglog, MSGLOGSIZE, "invalid server port");
+          						break;
+          					}
+          #endif''',k+'-port.diff')
+          assert git('write-tree').decode().strip()=='a9bda17401d317b90c7f0f97f8d5309951f87e4c'
+          m='module-cw-cycle-check.c'
+          s=git('show',':'+m).decode()
+          assert s.count('void cleanupcwcycle(void)')==1 and s.count('uint8_t checkcwcycle(')==1
+          # Serialize list lifetime and accounting without changing the existing read/write lock or validation decisions.
+          s=s.replace('void cleanupcwcycle(void)','''/* One transaction spans the snapshot, replacement and bookkeeping.
+           * Take this mutex before cwcycle_lock. Cleanup uses the same order. */
+          static pthread_mutex_t cycle_transaction = PTHREAD_MUTEX_INITIALIZER;
+
+          static void cleanupcwcycle_locked(void)''')
+          i=s.index('static bool is_active_stage3')
+          s=s[:i]+'''void cleanupcwcycle(void)
+          {
+          	SAFE_MUTEX_LOCK(&cycle_transaction);
+          	cleanupcwcycle_locked();
+          	SAFE_MUTEX_UNLOCK(&cycle_transaction);
+          }
+
+          '''+s[i:]
+          proto=s[s.index('uint8_t checkcwcycle('):].split('\n{',1)[0]
+          s=s.replace(proto,'static '+proto.replace('checkcwcycle(', 'checkcwcycle_locked('))
+          i=s.rindex('\n#endif')
+          s=s[:i].rstrip()+'\n\n'+proto+'''
+          {
+          	SAFE_MUTEX_LOCK(&cycle_transaction);
+          	uint8_t result = checkcwcycle_locked(client, er, reader, cw, rc, cycletime_fr, next_cw_cycle_fr
+          #ifdef CS_CACHEEX_AIO
+          			, localgenerated
+          #endif
+          	);
+          	SAFE_MUTEX_UNLOCK(&cycle_transaction);
+          	return result;
+          }
+          '''+s[i:]
+          blob=git('hash-object','-w','--stdin',data=s.encode()).decode().strip()
+          git('update-index','--cacheinfo','100644,'+blob+','+m)
+          fixed=git('write-tree').decode().strip()
+          assert fixed=='c9239eaa4da834803d31c09d05f42b61c52dde22',fixed
+          assert git('show',fixed+':globals.h').count(b'"2.27.01-12110"')==1
+          print('VERIFIED r12110',k,fixed,flush=True)
+
+          # Test the round trip in a private index. No patch files or artifacts leave this job.
+          paths=['.',':!.github',':!.gitlab',':!emu']
+          change=git('diff','--full-index','--binary',tip,fixed,'--',*paths)
+          assert change
+          git('read-tree',tip)
+          git('apply','--cached','--check','-',data=change)
+          git('apply','--cached','-',data=change)
+          git('diff','--cached','--quiet',fixed,'--',*paths)
+          git('apply','--cached','--reverse','-',data=change)
+          git('diff','--cached','--quiet',tip,'--')
+          print('ROUNDTRIP OK',flush=True)
+          out=P('../suite').resolve()
+          out.mkdir()
+          sp.run(['tar','-xf','-','-C',str(out)],input=git('archive',fixed),check=True)
+          os.chdir(out)
+          src=p=work=P('.')
+          def run(*a,env=None):
+           return sp.run(a,env=env,stdout=sp.PIPE,stderr=sp.STDOUT,check=True,timeout=420).stdout.decode(errors='replace')
+          def build():
+           try: run('make','-j4','tests')
+           except sp.CalledProcessError as e:
+            print(e.stdout.decode(errors='replace')[-2000:]);raise
+          def suite(**kwargs):
+           log=run('./tests.bin',env=dict(os.environ,**kwargs))
+           assert 'core: CW cycle check' in log and 'Summary: 0 failure(s)' in log
+           print('SUITE OK',log.count('[OK]'),flush=True)
+           return log
+          run('bash','config.sh','--enable','CW_CYCLE_CHECK','--disable','WITH_SIGNING','WITH_SOFTCAM')
+          conf=P('config.h').read_text().splitlines()
+          assert '#define CW_CYCLE_CHECK 1' in conf and '#define WITH_EMU 1' in conf
+          assert not set(conf)&{'#define WITH_SIGNING 1','#define WITH_SOFTCAM 1'}
+          build()
+          suite()
+          t=(src/'tests.c').read_text()
+          init=t[t.index('struct s_auth acc;',t.index('/* 1. New entry with cwcycle')):t.index('cfg.cwcycle_usecwcfromce = 0;',t.index('/* 1. New entry with cwcycle'))]
+          t=t.replace('static int run_cwcycle_tests(void)', '''extern int probe_cycle_state(void);
+          static pthread_barrier_t probe_start;
+          static void *probe_worker(void *arg)
+          {
+           uint8_t sample[16];
+           memcpy(sample,arg,sizeof(sample));
+           time_t base_t=getenv("FRESH")?time(NULL):time(NULL)-180;
+           '''+init+'''
+           static unsigned serial;
+           unsigned worker=__atomic_fetch_add(&serial,1,__ATOMIC_RELAXED);
+           er.srvid=0x3571;
+           pthread_barrier_wait(&probe_start);
+           for(int j=0;j<1000;j++){
+             if(getenv("FRESH")) er.srvid=0x4000+worker*1000+j;
+             er.tps.time=base_t+j/10;
+             er.ecmd5[0]=(uint8_t)j;
+             test_checkcwcycle(&cl,&er,NULL,sample,E_FOUND,10,0);
+             if(j%25==0) cleanupcwcycle();
+           }
+           return NULL;
+          }
+          static int run_cwcycle_tests(void)''')
+          anchor='\tcfg.keepcycletime = 0;\n\tcleanupcwcycle();'
+          assert t.count(anchor)==1
+          t=t.replace(anchor,''' if(getenv("RUN_CONCURRENCY")){
+            pthread_t ids[8];
+            cfg.cwcycle_usecwcfromce=0;
+            cfg.maxcyclelist=20000;
+            cfg.keepcycletime=0;
+            if(pthread_barrier_init(&probe_start,NULL,8)) abort();
+            for(int j=0;j<8;j++) if(pthread_create(&ids[j],NULL,probe_worker,cw1)) abort();
+            for(int j=0;j<8;j++) if(pthread_join(ids[j],NULL)) abort();
+            pthread_barrier_destroy(&probe_start);
+            failures+=probe_cycle_state();
+           }
+          '''+anchor)
+          probe='''
+          int probe_cycle_state(void)
+          {
+           int active=0, count=0;
+           struct s_cw_cycle_check *prev=NULL;
+           for(struct s_cw_cycle_check *p=cw_cc_list;p;p=p->next){
+            if(p->prev!=prev || ++count>100000) return 1;
+            if(!p->old) active++;
+            prev=p;
+           }
+           printf("PROBE threads=8 calls=8000 cleanup=320 nodes=%d active=%d counter=%d\\n",count,active,cw_cc_list_size);
+           return active!=cw_cc_list_size;
+          }
+          '''
+          P(m).write_text(s+probe)
+          P('tests.c').write_text(t)
+          build()
+          for mode in [{},{'FRESH':'1'}]:
+           for _ in range(3):
+            log=suite(RUN_CONCURRENCY='1',**mode)
+            match=re.search(r'PROBE .*?active=(\d+) counter=(\d+)',log)
+            assert match and match[1]==match[2] and (not mode or match[1]=='8000')
+            print(match[0],flush=True)
+          def source(f):return (work/f).read_text()
+          def add(s,a,b):
+           if s.count(a)!=1:raise ValueError(a)
+           return s.replace(a,b)
+          p=work
+          s=source('oscam-ecm.c')
+          a='int32_t send_dcw(struct s_client *client, ECM_REQUEST *er)\n{'
+          s=add(s,a,'int obs_u,obs_s,obs_pre,obs_end,obs_n,obs_id;\n'+a+'\n obs_end=er->rc; obs_n++;')
+          for a,b in [('// invalid (ufilters)','obs_u++;'),('// invalid (sfilter)','obs_s++;'),('// Check for odd/even byte','obs_pre=er->rc; obs_id=er->prid;')]:s=add(s,a,b+' '+a)
+          (p/'oscam-ecm.c').write_text(s)
+          t=source('tests.c')
+          init=t[t.index('static int run_newcamd_default_provid_tests(void)'):t.index('/* 1. Single-filter port:')].replace('run_newcamd_default_provid_tests(void)','integration(int i)')
+          a='int run_all_tests(void)\n{'
+          t=add(t,a,init+' extern int obs_u,obs_s,obs_pre,obs_end,obs_n,obs_id;\n char buf[]="10000@0100:000068;0500:032830";\n chk_port_tab(buf,&cfg.ncd_ptab);\n mod0->ptab=cfg.ncd_ptab;\n cfg.ncd_mgclient=0;\n if(i==2)cl.grp=0;\n if(i==3)cl.disabled=1;\n if(i==4)cl.expirationdate=1;\n FILTER filter={0};\n if(i==5 || i==8){\n cl.ftab.filts=&filter;\n cl.ftab.nfilts=1;\n cl.ftab.filts[0].caid=0x0100;\n cl.ftab.filts[0].nprids=1;\n cl.ftab.filts[0].prids[0]=0x69;\n }\n if(i==7 || i==8)cl.port_idx=cfg.ncd_ptab.nports;\n ECM_REQUEST *er=NULL;\n if(!cs_malloc(&er,sizeof(*er)))return 2;\n er->caid=i==6?0x0500:0x0100;\n er->prid=i==1?0x69:(i==0||i==6?0:0x68);\n er->srvid=0x1234;\n er->ecmlen=4;\n er->ecm[0]=i==9?0:0x80;\n er->ecm[2]=1;\n get_cw(&cl,er);\n int want[]={4,8,8,12,E_EXPDATE,8,4,8,8,8};\n printf("u=%d s=%d id=%06X pre=%d end=%d want=%d calls=%d\\n",obs_u,obs_s,obs_id,obs_pre,obs_end,want[i],obs_n);\n return obs_n!=1 || obs_end!=want[i] || obs_u!=(i<2 || i>4) || obs_s!=(i<2 || i==6 || i==7 || i==9) || obs_pre!=((i==0 || i==6 || i==9)?E_UNHANDLED:want[i]) || (i==0 && obs_id!=0x68) || (i==6 && obs_id!=0x32830);\ncleanup:\n (void)saved_ptab;(void)saved_mgclient;(void)saved_first_client;(void)saved_mod0;(void)has_key;\n return failures+1;\n}\n'+a+'\n if(getenv("REG_CASE"))return integration(atoi(getenv("REG_CASE")));')
+          (p/'tests.c').write_text(t)
+          build()
+          for i in range(10):
+           assert 'calls=1' in run('./tests.bin',env=dict(os.environ,REG_CASE=str(i)))
+          print('PORT FILTER 10/10',flush=True)
+          PYTEST
