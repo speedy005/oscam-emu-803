@@ -16,7 +16,6 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout proposed merge
-        if: github.head_ref != 'review/emu-workflows-710fc24fcb'
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           fetch-depth: 0
@@ -46,7 +45,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git show -s --format=%P HEAD)" = "$BASE $TIP"
-          test "$(git show -s --format=%P "$TIP")" = "76885cefe55e2a038f85c67ad937f30fc277b8fd"
+          test "$(git show -s --format=%P "$TIP")" = "783c67207184745224a190a9de5d4f4098309c33"
           test "$(git rev-parse --is-shallow-repository)" = false
           git merge-base --is-ancestor "$BASE" "$TIP"
           python3 -I - <<'PY'
