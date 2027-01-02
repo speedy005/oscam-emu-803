@@ -249,6 +249,9 @@ jobs:
         verify origin oscam-gitlab "$TIP"
         verify https://github.com/speedy005/oscam-git.git master "$TIP"
         verify https://git.streamboard.info/common/oscam.git master "$TIP"
+    - name: Validated merge ${{ github.sha }}
+      shell: bash
+      run: 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'
   patch:
     name: EMU 803 patch
     needs: integrity
@@ -289,11 +292,56 @@ jobs:
         fetch-depth: '0'
         persist-credentials: false
         ref: ${{ github.sha }}
+    - name: Run CW cycle regression suite
+      shell: bash
+      run: |
+        set -euo pipefail
+        probe=$(mktemp -d)
+        git archive "$GITHUB_SHA" | tar -xf - -C "$probe"
+        cd "$probe"
+        ./config.sh --enable CW_CYCLE_CHECK --disable WITH_SIGNING WITH_SOFTCAM
+        grep -Fx '#define CW_CYCLE_CHECK 1' config.h
+        if grep -Eq '^#define (WITH_SIGNING|WITH_SOFTCAM) ' config.h; then exit 1; fi
+        make -j2 tests
+        grep '^CONFIG_CW_CYCLE_CHECK=y' build-tests/*/config.mak
+        timeout 180 ./tests.bin 2>&1 | tee "$RUNNER_TEMP/cycle-suite.log"
+        grep -E '^core: CW cycle check +\[OK\]' "$RUNNER_TEMP/cycle-suite.log"
+        grep -F 'Summary: 0 failure(s)' "$RUNNER_TEMP/cycle-suite.log"
     - shell: bash
       run: |
         set -euo pipefail
-        ./config.sh --enable all --disable WITH_SOFTCAM
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        test "$(git rev-parse HEAD:.gitmodules)" = 3c37c285087b1b6c2c42b323f1cd7f682e0b07da
+        git diff --exit-code HEAD -- .gitmodules
+        pin=$(git rev-parse HEAD:wiki)
+        test "$(git ls-tree HEAD -- wiki)" = "160000 commit $pin"$'\twiki'
+        test ! -L wiki
+        url=https://git.streamboard.info/common/oscam.wiki.git
+        test "$(git config -f .gitmodules submodule.wiki.url)" = "$url"
+        git submodule update --init --checkout --no-recommend-shallow -- wiki
+        test "$(git -C wiki config remote.origin.url)" = "$url"
+        # The upstream build calls submodule update --remote. Fetch only the recorded object.
+        if [[ "$(git -C wiki config --get-all remote.origin.fetch)" != "$pin:refs/remotes/origin/verified-$pin" ]]; then
+          git -C wiki config --replace-all remote.origin.fetch "$pin:refs/remotes/origin/verified-$pin"
+        fi
+        if [[ "$(git config --local --get submodule.wiki.branch || true)" != "verified-$pin" ]]; then
+          git config --local submodule.wiki.branch "verified-$pin"
+        fi
+        git -C wiki fetch --no-tags origin
+        verify_wiki() {
+          test "$(git -C wiki rev-parse HEAD)" = "$pin"
+          test "$(git -C wiki rev-parse refs/remotes/origin/verified-$pin)" = "$pin"
+          test "$(git -C wiki config --get-all remote.origin.fetch)" = "$pin:refs/remotes/origin/verified-$pin"
+          test -z "$(git -C wiki status --porcelain --untracked-files=all --ignored)"
+          git -C wiki fsck --full --no-dangling
+          echo "Wiki verified $pin"
+        }
+        verify_wiki
+        ./config.sh --enable all --disable WITH_SOFTCAM WITH_SIGNING
+        grep -Fx '//#define WITH_SIGNING 1' config.h
         make -j2
+        verify_wiki
         python3 -I - <<'PY'
         from pathlib import Path
         import hashlib

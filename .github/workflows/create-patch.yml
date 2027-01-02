@@ -17,6 +17,10 @@ on:
         description: 'Upstream Branch'
         required: false
         default: 'master'
+      approved_sha256:
+        description: 'Optional approved patch SHA-256 for a separately authorized publication'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -31,24 +35,24 @@ jobs:
     runs-on: ubuntu-latest
 
     env:
-      UPSTREAM_URL: ${{ inputs.upstream_url || vars.UPSTREAM_URL }}
+      UPSTREAM_URL: ${{ inputs.upstream_url || vars.UPSTREAM_URL || 'https://github.com/speedy005/oscam-git.git' }}
       UPSTREAM_BRANCH: ${{ inputs.upstream_branch || 'master' }}
       TZ: Europe/Berlin
 
     steps:
       - name: Checkout master
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           ref: master
           fetch-depth: 0
           persist-credentials: false
 
       - name: Checkout oscam-emu-patch
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: speedy005/oscam-emu-patch
           ref: master
-          token: ${{ secrets.ACTIONS_TOKEN }}
+          persist-credentials: false
           path: emu
           fetch-depth: 0
 
@@ -63,6 +67,11 @@ jobs:
             exit 1
           fi
 
+          [[ "$UPSTREAM_BRANCH" == master ]]
+          case "$UPSTREAM_URL" in
+            https://github.com/speedy005/oscam-git.git|https://git.streamboard.info/common/oscam.git) ;;
+            *) echo "::error::Unexpected upstream"; exit 1 ;;
+          esac
           echo "Upstream branch: ${UPSTREAM_BRANCH}"
 
           git remote remove upstream 2>/dev/null || true
@@ -87,10 +96,13 @@ jobs:
             echo "::error::Upstream revision has not been merged. Manual review required."
             exit 1
           fi
+          for url in https://github.com/speedy005/oscam-git.git https://git.streamboard.info/common/oscam.git; do
+            [[ "$(git ls-remote --exit-code "$url" refs/heads/master)" == "$BASE_SHA"$'\trefs/heads/master' ]]
+          done
           VERSION="$(bash ./config.sh --oscam-version)"
-          COMMIT="$(bash ./config.sh --oscam-commit)"
+          COMMIT="${BASE_SHA:0:8}"
           [[ "$VERSION" =~ ^[0-9A-Za-z._+-]+-803$ && "$COMMIT" =~ ^[0-9a-f]{8}$ ]]
-          PATCH_DATE="$(date '+%Y-%m-%d %H:%M:%S %Z (%:z)')"
+          PATCH_DATE="$(date -d "@$(git show -s --format=%ct "$TARGET_SHA")" '+%Y-%m-%d %H:%M:%S %Z (%:z)')"
 
           PATCH_FILE="emu/oscam-emu-803.patch"
           [[ -d emu && ! -L emu && ! -L "$PATCH_FILE" ]]
@@ -113,6 +125,29 @@ jobs:
               ':!emu'
           } > "$TEMP_PATCH"
 
+          VARIANT=803
+          set -euo pipefail
+          version_at() {
+            git show "$1:globals.h" | sed -nE 's/^#define[[:space:]]+CS_VERSION[[:space:]]+"([0-9]+\.[0-9]+\.[0-9]+-[0-9]+)"[[:space:]]*$/\1/p'
+          }
+          SOURCE_VERSION=$(version_at "$BASE_SHA")
+          [[ "$SOURCE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]]
+          [[ "$(version_at "$TARGET_SHA")" == "$SOURCE_VERSION" ]]
+          [[ "$(git show "$TARGET_SHA:module-emulator-osemu.h" | awk '$1=="#define" && $2=="EMU_VERSION"{print $3}')" == "$VARIANT" ]]
+          [[ "$VERSION" == "$SOURCE_VERSION-$VARIANT" && "$COMMIT" == "${BASE_SHA:0:8}" ]]
+          [[ "$(git rev-parse --verify "$COMMIT^{commit}")" == "$BASE_SHA" ]]
+          [[ "$(head -1 "$TEMP_PATCH")" == "patch version: $VERSION ($COMMIT)" ]]
+          [[ "$(sed -n '2p' "$TEMP_PATCH")" == "patch date: $PATCH_DATE" ]]
+          [[ "$(sed -n '3p' "$TEMP_PATCH")" == '---' ]]
+          git diff --binary --full-index "$BASE_SHA" "$TARGET_SHA" -- . ':!.github' ':!.gitlab' ':!emu' > "$TEST_DIR/body"
+          test -s "$TEST_DIR/body"
+          tail -n +4 "$TEMP_PATCH" | cmp - "$TEST_DIR/body"
+          bytes=$(wc -c < "$TEMP_PATCH")
+          [[ "$bytes" -eq $(( $(head -3 "$TEMP_PATCH" | wc -c) + $(wc -c < "$TEST_DIR/body") )) ]]
+          digest=$(sha256sum "$TEMP_PATCH" | cut -d' ' -f1)
+          printf 'EMU %s source=%s target=%s bytes=%s SHA256=%s\n' "$VARIANT" "$BASE_SHA" "$TARGET_SHA" "$bytes" "$digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "bytes=$bytes" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
           # Apply the complete candidate to an isolated index, including binary changes.
           (
             export GIT_INDEX_FILE="$TEST_DIR/index"
@@ -141,22 +176,41 @@ jobs:
           HASH="$(git hash-object --no-filters "$TEMP_PATCH")"
           chmod 644 "$TEMP_PATCH"
           mv -T "$TEMP_PATCH" "$PATCH_FILE"
+          [[ "$(wc -c < "$PATCH_FILE")" == "$bytes" ]]
+          [[ "$(sha256sum "$PATCH_FILE" | cut -d' ' -f1)" == "$digest" ]]
           echo "OSCAM_VERSION=${VERSION}" >> "$GITHUB_ENV"
           echo "verified=$HASH" >> "$GITHUB_OUTPUT"
 
       - name: Commit and push oscam-emu-803.patch
-        if: success() && steps.candidate.outputs.verified != ''
+        if: >-
+          success() && github.event_name == 'workflow_dispatch' &&
+          steps.candidate.outputs.verified != '' && inputs.approved_sha256 != '' &&
+          inputs.approved_sha256 == steps.candidate.outputs.digest &&
+          vars.APPROVED_PATCH_SHA256 == steps.candidate.outputs.digest &&
+          vars.APPROVED_PATCH_MASTER == github.sha
         env:
+          APPROVED: ${{ vars.APPROVED_PATCH_SHA256 }}
+          EXPECTED_SIZE: ${{ steps.candidate.outputs.bytes }}
+          PUSH_TOKEN: ${{ secrets.ACTIONS_TOKEN }}
           VERIFIED: ${{ steps.candidate.outputs.verified }}
         working-directory: emu
         run: |
           set -euo pipefail
 
+          [[ -n "$PUSH_TOKEN" && "$(git remote get-url --push origin)" =~ ^https://github\.com/speedy005/oscam-emu-patch(\.git)?$ ]]
+          auth=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          unset PUSH_TOKEN
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$(git remote get-url --push origin)/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
           git config --local user.name "oscam-emu-bot"
           git config --local user.email "187860193+oscam-emu-bot@users.noreply.github.com"
 
           FILE="oscam-emu-803.patch"
           [[ -f "$FILE" && ! -L "$FILE" && -n "$VERIFIED" ]]
+          [[ "$(wc -c < "$FILE")" == "$EXPECTED_SIZE" ]]
+          [[ "$(sha256sum "$FILE" | cut -d' ' -f1)" == "$APPROVED" ]]
+          [[ "$(git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/master | cut -f1)" == "$GITHUB_SHA" ]]
           git diff --cached --quiet HEAD --
           git add -- "$FILE"
           paths="$(git diff --cached --no-renames --name-only HEAD --)"
@@ -187,3 +241,7 @@ jobs:
             git push origin HEAD:master
           fi
           [[ "$(git ls-remote --exit-code origin refs/heads/master | cut -f1)" == "$(git rev-parse HEAD)" ]]
+          git fetch --no-tags origin refs/heads/master
+          [[ "$(git rev-parse FETCH_HEAD)" == "$(git rev-parse HEAD)" ]]
+          [[ "$(git cat-file -s "FETCH_HEAD:$FILE")" == "$EXPECTED_SIZE" ]]
+          [[ "$(git show "FETCH_HEAD:$FILE" | sha256sum | cut -d' ' -f1)" == "$APPROVED" ]]

@@ -22,12 +22,16 @@ jobs:
 
     steps:
     - name: checkout master
-      uses: actions/checkout@v4
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        persist-credentials: false
 
     - name: build libdvbcsa
       run: |
         git clone https://github.com/oe-mirrors/libdvbcsa.git
         cd libdvbcsa
+        git checkout --detach 6c459854e737f3149666b3f842fbbe6eca9551eb
+        test "$(git rev-parse HEAD)" = 6c459854e737f3149666b3f842fbbe6eca9551eb
         ./bootstrap
         ./configure --enable-avx2
         make
@@ -35,5 +39,35 @@ jobs:
 
     - name: build oscam-emu
       run: |
-        ./config.sh --enable all --disable WITH_SOFTCAM
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        test "$(git rev-parse HEAD:.gitmodules)" = 3c37c285087b1b6c2c42b323f1cd7f682e0b07da
+        git diff --exit-code HEAD -- .gitmodules
+        pin=$(git rev-parse HEAD:wiki)
+        test "$(git ls-tree HEAD -- wiki)" = "160000 commit $pin"$'\twiki'
+        test ! -L wiki
+        url=https://git.streamboard.info/common/oscam.wiki.git
+        test "$(git config -f .gitmodules submodule.wiki.url)" = "$url"
+        git submodule update --init --checkout --no-recommend-shallow -- wiki
+        test "$(git -C wiki config remote.origin.url)" = "$url"
+        # The upstream build calls submodule update --remote. Fetch only the recorded object.
+        if [[ "$(git -C wiki config --get-all remote.origin.fetch)" != "$pin:refs/remotes/origin/verified-$pin" ]]; then
+          git -C wiki config --replace-all remote.origin.fetch "$pin:refs/remotes/origin/verified-$pin"
+        fi
+        if [[ "$(git config --local --get submodule.wiki.branch || true)" != "verified-$pin" ]]; then
+          git config --local submodule.wiki.branch "verified-$pin"
+        fi
+        git -C wiki fetch --no-tags origin
+        verify_wiki() {
+          test "$(git -C wiki rev-parse HEAD)" = "$pin"
+          test "$(git -C wiki rev-parse refs/remotes/origin/verified-$pin)" = "$pin"
+          test "$(git -C wiki config --get-all remote.origin.fetch)" = "$pin:refs/remotes/origin/verified-$pin"
+          test -z "$(git -C wiki status --porcelain --untracked-files=all --ignored)"
+          git -C wiki fsck --full --no-dangling
+          echo "Wiki verified $pin"
+        }
+        verify_wiki
+        ./config.sh --enable all --disable WITH_SOFTCAM WITH_SIGNING
+        grep -Fx '//#define WITH_SIGNING 1' config.h
         make
+        verify_wiki
