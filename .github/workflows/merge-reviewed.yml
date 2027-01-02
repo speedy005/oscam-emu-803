@@ -1,6 +1,12 @@
 name: Merge reviewed EMU 803
 on:
   workflow_dispatch:
+    inputs:
+      verify_only:
+        description: Check read permissions only
+        type: boolean
+        default: true
+        required: true
   workflow_call:
     inputs:
       candidate:
@@ -15,8 +21,54 @@ concurrency:
   group: reviewed-emu-merge
   cancel-in-progress: false
 jobs:
+  verify:
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_only == true && github.ref == 'refs/heads/master' && github.repository == 'speedy005/oscam-emu-803' && github.actor_id == '67871007'
+    runs-on: ubuntu-latest
+    environment: emu-reviewed-merge
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - name: Verify read access without changing repository state
+        env:
+          GH_TOKEN: ${{ secrets.EMU_REVIEWED_MERGE_TOKEN }}
+        shell: bash
+        run: |
+          python3 -IB - <<'PYTHON'
+          import os,json,subprocess
+          def require(ok,reason):
+              if not ok:raise SystemExit(reason)
+          def read(endpoint,*args):
+              result=subprocess.run(['gh','api','--hostname','github.com',endpoint,*args],capture_output=True,timeout=30)
+              require(result.returncode==0,'Read access denied or API unavailable: '+endpoint.split('?')[0])
+              try:return json.loads(result.stdout)
+              except ValueError:raise SystemExit('Invalid API response')
+          repo=os.environ['GITHUB_REPOSITORY']
+          require(bool(os.environ.get('GH_TOKEN')),'Missing environment secret')
+          require(read('user')['id']==67871007,'Unexpected token owner')
+          def get(path):return read('repos/'+repo+'/'+path)
+          require(get('git/ref/heads/master')['object']['sha']==os.environ['GITHUB_SHA'],'Unexpected master')
+          require(get('actions/workflows/merge-reviewed.yml')['state']=='active','Workflow unavailable')
+          require(isinstance(get('pulls?per_page=1'),list),'PR read failed')
+          query='query($name:String!){repository(owner:"speedy005",name:$name){viewerPermission}}'
+          view=read('graphql','-f','query='+query,'-f','name='+repo.split('/')[1])
+          require(view['data']['repository']['viewerPermission'] in ('ADMIN','MAINTAIN','WRITE'),'Owner role insufficient')
+          rules=get('rules/branches/master')
+          if repo=='speedy005/oscam-emu-803':
+              classic=get('branches/master/protection')
+              require(classic['enforce_admins']['enabled'] is True and classic['allow_force_pushes']['enabled'] is False
+                      and isinstance(classic['required_pull_request_reviews'],dict),'Classic protection not verified')
+          else:
+              require({'pull_request','non_fast_forward','deletion'}<={x['type'] for x in rules},'Master protection missing')
+          checks={c['context'] for x in rules if x['type']=='required_status_checks' and x['parameters']['strict_required_status_checks_policy'] is True
+                  for c in x['parameters']['required_status_checks'] if c['integration_id']==15368}
+          require(set(['EMU 803 Phase 6 required', 'EMU 803 build', 'EMU 803 integrity', 'EMU 803 ordinary build required', 'EMU 803 patch', 'EMU 803 protected paths required', 'EMU 803 security', 'EMU 803 workflow validation required', 'Protect .github', 'Workflow validation', 'build'])<=checks,'Required checks not verified')
+          for rid in {x['ruleset_id'] for x in rules}:
+              rule=get('rulesets/'+str(rid))
+              require(rule.get('enforcement')=='active' and rule.get('bypass_actors')==[], 'Ruleset inactive, bypass present or bypass data unavailable')
+          print('Read checks passed. Token write permission was not tested.')
+          PYTHON
   merge:
-    if: github.repository == 'speedy005/oscam-emu-803' && github.ref == 'refs/heads/master' && vars.EMU_803_PHASE6B == 'APPROVED'
+    if: (github.event_name != 'workflow_dispatch' || inputs.verify_only == false) && github.repository == 'speedy005/oscam-emu-803' && github.ref == 'refs/heads/master' && vars.EMU_803_PHASE6B == 'APPROVED'
     runs-on: ubuntu-latest
     environment: emu-reviewed-merge
     timeout-minutes: 10
@@ -158,12 +210,12 @@ jobs:
                   rules=get('rules/branches/master')
                   for rid in {x['ruleset_id'] for x in rules}:
                       rule=get('rulesets/'+str(rid))
-                      require(rule['enforcement']=='active' and not rule.get('bypass_actors'),'Ruleset bypass')
+                      require(rule['enforcement']=='active' and rule.get('bypass_actors')==[],'Ruleset bypass or missing bypass data')
                   if v=='802':
                       require({'pull_request','non_fast_forward','deletion'}<={x['type'] for x in rules},'Master protection missing')
                   else:
                       policy=get('branches/master/protection')
-                      require(policy['enforce_admins']['enabled'] and not policy['allow_force_pushes']['enabled'] and
+                      require(policy['enforce_admins']['enabled'] and policy['allow_force_pushes']['enabled'] is False and
                               isinstance(policy.get('required_pull_request_reviews'),dict),'Master protection missing')
                   query='query($name:String!,$n:Int!){repository(owner:"speedy005",name:$name){pullRequest(number:$n){reviewDecision mergeStateStatus isDraft headRefOid baseRefOid}}}'
                   review=api('graphql','-f','query='+query,'-f','name='+repo.split('/')[1],'-F','n='+str(number))
