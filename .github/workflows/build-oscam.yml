@@ -58,7 +58,7 @@ jobs:
         git -C wiki fetch --no-tags origin
         verify_wiki() {
           test "$(git -C wiki rev-parse HEAD)" = "$pin"
-          test "$(git -C wiki rev-parse refs/remotes/origin/verified-$pin)" = "$pin"
+          test "$(git -C wiki rev-parse "refs/remotes/origin/verified-$pin")" = "$pin"
           test "$(git -C wiki config --get-all remote.origin.fetch)" = "$pin:refs/remotes/origin/verified-$pin"
           test -z "$(git -C wiki status --porcelain --untracked-files=all --ignored)"
           git -C wiki fsck --full --no-dangling

@@ -113,10 +113,10 @@ jobs:
             fi
             retry_read git fetch --no-tags "$source_url" refs/heads/master
             [[ "$(git rev-parse FETCH_HEAD)" == "$source_tip" ]]
-            git merge-base --is-ancestor "$old" "$new" && git merge-base --is-ancestor "$new" "$source_tip" || {
+            if ! git merge-base --is-ancestor "$old" "$new" || ! git merge-base --is-ancestor "$new" "$source_tip"; then
               echo "::error::Tracking, mirror and source are not a fast-forward chain"
               exit 1
-            }
+            fi
             match origin master "$base"
             match origin oscam-gitlab "$old"
             match "$mirror" master "$new"

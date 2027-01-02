@@ -201,7 +201,8 @@ jobs:
           auth=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 -w0)
           echo "::add-mask::$auth"
           unset PUSH_TOKEN
-          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$(git remote get-url --push origin)/.extraheader"
+          push_url=$(git remote get-url --push origin)
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$push_url/.extraheader"
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
           git config --local user.name "oscam-emu-bot"
           git config --local user.email "187860193+oscam-emu-bot@users.noreply.github.com"
