@@ -12,13 +12,13 @@ permissions:
   contents: read
 jobs:
   security:
-    if: (github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'oscam-gitlab' || (github.head_ref == 'integration/r12110-c9239eaa4da8' && github.event.pull_request.number == 12 && github.event.pull_request.head.sha == '0beb12d3141e41fefb8c047f2597511cee17466b' && github.event.pull_request.base.sha == 'd609a84f905eeebd48bdcf0c1daf7ed3383731e1'))) || (github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'review/emu-workflows-710fc24fcb' && github.event.pull_request.number == 11 && github.event.pull_request.user.id == 67871007 && github.event.pull_request.base.sha == 'd609a84f905eeebd48bdcf0c1daf7ed3383731e1' && github.event.pull_request.head.sha == vars.EMU_803_WORKFLOW_TEST_HEAD))
+    if: (github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'oscam-gitlab' || (github.head_ref == 'integration/r12110-c9239eaa4da8' && github.event.pull_request.number == 12 && github.event.pull_request.head.sha == '0beb12d3141e41fefb8c047f2597511cee17466b' && github.event.pull_request.base.sha == 'd609a84f905eeebd48bdcf0c1daf7ed3383731e1'))) || (github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'review/solo-14dbdfc6f8ce' && github.event.pull_request.user.id == 67871007 && github.event.pull_request.base.sha == '14dbdfc6f8ced97eef85483c32370e4d9db2d384' && github.event.pull_request.head.sha == vars.EMU_803_WORKFLOW_TEST_HEAD)) || (github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'solo/') && github.event.pull_request.user.id == 67871007)
     name: EMU 803 security
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
     - name: Validate event and authenticated author ID
-      if: github.head_ref != 'review/emu-workflows-710fc24fcb'
+      if: github.head_ref != 'review/solo-14dbdfc6f8ce'
       env:
         ID: ${{ vars.EMU_803_TRUSTED_ID }}
         AUTHOR: ${{ github.event.pull_request.user.id }}
@@ -28,7 +28,7 @@ jobs:
       run: |
         set -euo pipefail
         [[ "$GITHUB_REPOSITORY" == 'speedy005/oscam-emu-803' && "$HEAD_REPO" == "$GITHUB_REPOSITORY" ]]
-        [[ ( "$GITHUB_HEAD_REF" == oscam-gitlab || "$GITHUB_HEAD_REF" == integration/r12110-c9239eaa4da8 ) && "$GITHUB_BASE_REF" == master && ( "$DRAFT" == false || "$DRAFT" == true ) ]]
+        [[ ( "$GITHUB_HEAD_REF" == oscam-gitlab || "$GITHUB_HEAD_REF" == solo/* || "$GITHUB_HEAD_REF" == integration/r12110-c9239eaa4da8 ) && "$GITHUB_BASE_REF" == master && ( "$DRAFT" == false || "$DRAFT" == true ) ]]
         [[ "$ID" =~ ^[1-9][0-9]*$ && "$ID" == "$AUTHOR" ]]
     - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       with:
@@ -36,7 +36,7 @@ jobs:
         persist-credentials: false
         ref: ${{ github.sha }}
     - name: Restricted observation profile
-      if: github.head_ref != 'review/emu-workflows-710fc24fcb'
+      if: github.head_ref != 'review/solo-14dbdfc6f8ce'
       shell: bash
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
@@ -44,6 +44,7 @@ jobs:
         PR_NUMBER: ${{ github.event.pull_request.number }}
         DRAFT: ${{ github.event.pull_request.draft }}
         SECURITY_RECORD: ${{ vars.EMU_803_FILTER_SECURITY_RECORD }}
+        SOLO: ${{ vars.EMU_803_PHASE6B }}
         REVIEW_SHA256: ${{ vars.EMU_803_PHASE6A_REVIEW_SHA256 }}
       run: |
         set -euo pipefail
@@ -155,6 +156,39 @@ jobs:
                 if check.returncode:stop()
             return review_digest({'evidence':evidence,'security':record})
 
+        def routine(base,source):
+            import re,subprocess
+            def git(*args):
+                return subprocess.check_output(['git','--no-replace-objects',*args])
+            def allowed(a,b):
+                raw=git('diff','--no-renames','--no-ext-diff','--raw','--no-abbrev','-z',a,b,'--').split(b'\0')
+                if raw.pop() or not raw or len(raw)%2:return False
+                for meta,name in zip(raw[::2],raw[1::2]):
+                    m,n,x,y,status=meta.decode('ascii').split()
+                    if (m,n,status)!=(':100644','100644','M'):return False
+                    if name not in (b'README.md',b'README.build',b'README.config',b'README.dvbapi_protocol',b'globals.h'):return False
+                    old,new=[git('cat-file','blob',o) for o in (x,y)]
+                    for data in (old,new):
+                        if b'\0' in data or len(data)>1048576:return False
+                        data.decode('utf-8')
+                    if name==b'globals.h':
+                        pattern=rb'(?m)^#define[ \t]+CS_VERSION[ \t]+"[0-9]+\.[0-9]+\.[0-9]+-([0-9]+)(-80[23])?"(?=\r?$)'
+                        prev,nextver=[re.findall(pattern,d) for d in (old,new)]
+                        if len(prev)!=1 or len(nextver)!=1 or prev[0][1]!=nextver[0][1] or int(prev[0][0])>=int(nextver[0][0]):return False
+                        if re.sub(pattern,b'@VERSION@',old)!=re.sub(pattern,b'@VERSION@',new):return False
+                return True
+            commits=git('rev-list','--reverse',base+'..'+source).decode().splitlines()
+            if not commits:return None
+            for c in commits:
+                parents=git('show','-s','--format=%P',c).decode().split()
+                if len(parents)!=1 or not allowed(parents[0],c):return None
+            result=subprocess.run(['git','--no-replace-objects','merge-tree','--write-tree',base,source],capture_output=True)
+            if result.returncode==1:return None
+            result.check_returncode()
+            tree=result.stdout.decode().strip()
+            if not re.fullmatch('[0-9a-f]{40}',tree) or not allowed(base,tree):return None
+            return tree
+
         def evidence_for(env):
             base,tip=oid(env['BASE']),oid(env['TIP'])
             head=oid(git('rev-parse','HEAD').decode().strip())
@@ -167,6 +201,13 @@ jobs:
             if git('merge-tree','--write-tree',base,tip).strip()!=git('rev-parse','HEAD^{tree}').strip():
                 raise SystemExit('Unexpected merge result')
             source=tip
+            if env.get('GITHUB_HEAD_REF','').startswith('solo/'):
+                source=oid(env['GITHUB_HEAD_REF'].split('-')[-1])
+                if env['GITHUB_HEAD_REF']!='solo/'+base+'-'+source or git('show','-s','--format=%P',tip).decode().split()!=[base,source]:
+                    raise SystemExit('Incorrect routine parents')
+                expected=routine(base,source)
+                if not expected or any(git('rev-parse',c+'^{tree}').decode().strip()!=expected for c in [tip,head]):
+                    raise SystemExit('Non-routine or conflicting integration')
             if tip=='0beb12d3141e41fefb8c047f2597511cee17466b':
                 source='19f6e70cee89bcb721ddd857b82a0be28c5c325e'
                 if base!='d609a84f905eeebd48bdcf0c1daf7ed3383731e1' or git('show','-s','--format=%P',tip).decode().split()!=[base,source]:
@@ -174,7 +215,7 @@ jobs:
                 if git('rev-parse',head+'^{tree}').decode().strip()!='c9239eaa4da834803d31c09d05f42b61c52dde22':
                     raise SystemExit('Integration tree mismatch')
             changes=[[base,head,inspect(base,head)]]
-            if source!=tip:changes.append([source,tip,inspect(source,tip)])
+            if source!=tip and not env.get("GITHUB_HEAD_REF","").startswith("solo/"):changes.append([source,tip,inspect(source,tip)])
             commits=git('rev-list','--reverse',base+'..'+source).decode().splitlines()
             if not commits:raise SystemExit('No upstream changes')
             for c in commits:
@@ -207,6 +248,9 @@ jobs:
             if env.get('DRAFT')!='false':
                 print('::warning::BLOCKED_DRAFT - manual review required')
                 raise SystemExit('Draft cannot pass Phase 6A')
+            if env.get('GITHUB_HEAD_REF','').startswith('solo/') and env.get('SOLO')=='APPROVED' and 'incident' not in evidence:
+                print('Routine classification confirmed. All remaining checks required.')
+                return
             if env.get('REVIEW_SHA256')!=digest:
                 print('::warning::BLOCKED_REVIEW - missing or outdated approval')
                 raise SystemExit('Manual approval required for this exact review SHA256')
@@ -230,7 +274,7 @@ jobs:
                 raise
         PY
     - name: Verify isolated workflow security
-      if: github.head_ref == 'review/emu-workflows-710fc24fcb'
+      if: github.head_ref == 'review/solo-14dbdfc6f8ce'
       shell: bash
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
@@ -239,13 +283,13 @@ jobs:
         set -euo pipefail
         test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
         test "$(git show -s --format=%P HEAD)" = "$BASE $TIP"
-        test "$(git show -s --format=%P "$TIP")" = "783c67207184745224a190a9de5d4f4098309c33"
+        test "$(git show -s --format=%P "$TIP")" = "14dbdfc6f8ced97eef85483c32370e4d9db2d384"
         test "$(git rev-parse --is-shallow-repository)" = false
         git merge-base --is-ancestor "$BASE" "$TIP"
         python3 -I - <<'PY'
         import os,subprocess
         def git(*a):return subprocess.check_output(['git',*a])
-        allow={b'.github/workflows/'+f+b'.yml' for f in b'build-oscam create-patch merge-gitlab merge-reviewed phase6-observe sync-gitlab workflow-validation'.split()}
+        allow={b'.github/workflows/'+f+b'.yml' for f in b'merge-gitlab merge-reviewed phase6-observe sync-gitlab'.split()}
         base,tip=os.environ['BASE'],os.environ['TIP']
         for rev in [tip,'HEAD']:
             paths=set(git('diff','--no-renames','--name-only','-z',base,rev).split(b'\0')[:-1])
@@ -269,7 +313,7 @@ jobs:
         persist-credentials: false
         ref: ${{ github.sha }}
     - shell: bash
-      if: github.head_ref != 'review/emu-workflows-710fc24fcb'
+      if: github.head_ref != 'review/solo-14dbdfc6f8ce'
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
         TIP: ${{ github.event.pull_request.head.sha }}
@@ -285,7 +329,9 @@ jobs:
           [[ "$value" == "$3"$'\t'"refs/heads/$2" ]]
         }
         verify origin master "$BASE"
-        if [[ "$TIP" == 0beb12d3141e41fefb8c047f2597511cee17466b ]]; then
+        if [[ "$GITHUB_HEAD_REF" == solo/* ]]; then
+          TIP=$(git rev-parse "$TIP^2")
+        elif [[ "$TIP" == 0beb12d3141e41fefb8c047f2597511cee17466b ]]; then
           [[ "$(git show -s --format=%P "$TIP")" == "$BASE 19f6e70cee89bcb721ddd857b82a0be28c5c325e" ]]
           TIP=19f6e70cee89bcb721ddd857b82a0be28c5c325e
         fi
@@ -293,11 +339,11 @@ jobs:
         verify https://github.com/speedy005/oscam-git.git master "$TIP"
         verify https://git.streamboard.info/common/oscam.git master "$TIP"
     - name: Validated merge ${{ github.sha }}
-      if: github.head_ref != 'review/emu-workflows-710fc24fcb'
+      if: github.head_ref != 'review/solo-14dbdfc6f8ce'
       shell: bash
       run: 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'
     - name: Verify isolated workflow integrity
-      if: github.head_ref == 'review/emu-workflows-710fc24fcb'
+      if: github.head_ref == 'review/solo-14dbdfc6f8ce'
       shell: bash
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
@@ -320,13 +366,15 @@ jobs:
         persist-credentials: false
         ref: ${{ github.sha }}
     - shell: bash
-      if: github.head_ref != 'review/emu-workflows-710fc24fcb'
+      if: github.head_ref != 'review/solo-14dbdfc6f8ce'
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
         TIP: ${{ github.event.pull_request.head.sha }}
       run: |
         set -euo pipefail
-        if [[ "$TIP" == 0beb12d3141e41fefb8c047f2597511cee17466b ]]; then
+        if [[ "$GITHUB_HEAD_REF" == solo/* ]]; then
+          TIP=$(git rev-parse "$TIP^2")
+        elif [[ "$TIP" == 0beb12d3141e41fefb8c047f2597511cee17466b ]]; then
           [[ "$(git show -s --format=%P "$TIP")" == "$BASE 19f6e70cee89bcb721ddd857b82a0be28c5c325e" ]]
           TIP=19f6e70cee89bcb721ddd857b82a0be28c5c325e
         fi
@@ -343,7 +391,7 @@ jobs:
         git apply --cached --reverse "$file"
         git diff --cached --quiet "$TIP" --
     - name: Verify isolated workflow patch
-      if: github.head_ref == 'review/emu-workflows-710fc24fcb'
+      if: github.head_ref == 'review/solo-14dbdfc6f8ce'
       shell: bash
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
@@ -372,7 +420,7 @@ jobs:
         persist-credentials: false
         ref: ${{ github.sha }}
     - name: Run CW cycle regression suite
-      if: github.head_ref != 'review/emu-workflows-710fc24fcb'
+      if: github.head_ref != 'review/solo-14dbdfc6f8ce'
       shell: bash
       run: |
         set -euo pipefail
@@ -388,7 +436,7 @@ jobs:
         grep -E '^core: CW cycle check +\[OK\]' "$RUNNER_TEMP/cycle-suite.log"
         grep -F 'Summary: 0 failure(s)' "$RUNNER_TEMP/cycle-suite.log"
     - shell: bash
-      if: github.head_ref != 'review/emu-workflows-710fc24fcb'
+      if: github.head_ref != 'review/solo-14dbdfc6f8ce'
       run: |
         set -euo pipefail
         set -euo pipefail
@@ -431,7 +479,7 @@ jobs:
         for p in bins:print(hashlib.sha256(p.read_bytes()).hexdigest())
         PY
     - name: Verify isolated workflow build
-      if: github.head_ref == 'review/emu-workflows-710fc24fcb'
+      if: github.head_ref == 'review/solo-14dbdfc6f8ce'
       shell: bash
       env:
         BASE: ${{ github.event.pull_request.base.sha }}

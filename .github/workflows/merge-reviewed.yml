@@ -53,10 +53,10 @@ jobs:
               require(ref=='refs/heads/master','Unexpected branch')
               return oid(sha)
 
-          def validate(p,repo,base,tip,test):
+          def validate(p,repo,base,tip,test,source):
               require(p['state']=='open' and p['draft'] is False and p['auto_merge'] is None,'Review required')
               require(p['user']['id']==67871007 and p['mergeable'] is True and p['mergeable_state']=='clean','PR blocked or conflicted')
-              for key,branch,sha in [('base','master',base),('head','oscam-gitlab',tip)]:
+              for key,branch,sha in [('base','master',base),('head','solo/'+base+'-'+source,tip)]:
                   row=p[key]
                   require((row['repo']['full_name'],row['ref'],row['sha'])==(repo,branch,sha),'Branch or identity changed')
               require(p['merge_commit_sha']==test,'Test merge changed')
@@ -68,6 +68,39 @@ jobs:
               require(any(s['name']=='Validated merge '+test and s['conclusion']=='success'
                           for j in rows if j['name'].endswith(' integrity') for s in j['steps']),'Stale evidence')
 
+          def routine(base,source):
+              import re,subprocess
+              def git(*args):
+                  return subprocess.check_output(['git','--no-replace-objects',*args])
+              def allowed(a,b):
+                  raw=git('diff','--no-renames','--no-ext-diff','--raw','--no-abbrev','-z',a,b,'--').split(b'\0')
+                  if raw.pop() or not raw or len(raw)%2:return False
+                  for meta,name in zip(raw[::2],raw[1::2]):
+                      m,n,x,y,status=meta.decode('ascii').split()
+                      if (m,n,status)!=(':100644','100644','M'):return False
+                      if name not in (b'README.md',b'README.build',b'README.config',b'README.dvbapi_protocol',b'globals.h'):return False
+                      old,new=[git('cat-file','blob',o) for o in (x,y)]
+                      for data in (old,new):
+                          if b'\0' in data or len(data)>1048576:return False
+                          data.decode('utf-8')
+                      if name==b'globals.h':
+                          pattern=rb'(?m)^#define[ \t]+CS_VERSION[ \t]+"[0-9]+\.[0-9]+\.[0-9]+-([0-9]+)(-80[23])?"(?=\r?$)'
+                          prev,nextver=[re.findall(pattern,d) for d in (old,new)]
+                          if len(prev)!=1 or len(nextver)!=1 or prev[0][1]!=nextver[0][1] or int(prev[0][0])>=int(nextver[0][0]):return False
+                          if re.sub(pattern,b'@VERSION@',old)!=re.sub(pattern,b'@VERSION@',new):return False
+                  return True
+              commits=git('rev-list','--reverse',base+'..'+source).decode().splitlines()
+              if not commits:return None
+              for c in commits:
+                  parents=git('show','-s','--format=%P',c).decode().split()
+                  if len(parents)!=1 or not allowed(parents[0],c):return None
+              result=subprocess.run(['git','--no-replace-objects','merge-tree','--write-tree',base,source],capture_output=True)
+              if result.returncode==1:return None
+              result.check_returncode()
+              tree=result.stdout.decode().strip()
+              if not re.fullmatch('[0-9a-f]{40}',tree) or not allowed(base,tree):return None
+              return tree
+
           def main():
               repo=os.environ['GITHUB_REPOSITORY']
               v={'speedy005/oscam-emu-new':'802','speedy005/oscam-emu-803':'803'}[repo]
@@ -76,14 +109,16 @@ jobs:
               def get(path):return api(root+path)
               def ref(branch):return oid(get('git/ref/heads/'+branch)['object']['sha'])
               base=oid(os.environ['GITHUB_SHA'])
-              tip=ref('oscam-gitlab')
+              source=ref('oscam-gitlab')
+              branch='solo/'+base+'-'+source
               if os.environ.get('CANDIDATE'):
-                  require(oid(os.environ['CANDIDATE'])==tip,'Sync candidate changed')
-              prs=get('pulls?state=open&base=master&head=speedy005:oscam-gitlab')
+                  require(oid(os.environ['CANDIDATE'])==source,'Sync candidate changed')
+              prs=get('pulls?state=open&base=master&head=speedy005:'+branch)
               if not prs:
-                  require(get('compare/'+base+'...'+tip)['ahead_by']==0,'Missing PR')
-                  print('Already integrated')
+                  print('No automatic candidate')
                   return
+              tip=ref(branch)
+              require([x['sha'] for x in get('git/commits/'+tip)['parents']]==[base,source],'Unexpected integration')
               require(len(prs)==1,'Ambiguous PR')
               number=int(prs[0]['number'])
               path='pulls/'+str(number)
@@ -99,32 +134,49 @@ jobs:
                   return
               test=oid(p['merge_commit_sha'])
               def freshness():
-                  require(ref('master')==base and ref('oscam-gitlab')==tip,'Branch changed')
-                  require(remote('https://git.streamboard.info/common/oscam.git')==tip==
+                  require(ref('master')==base and ref('oscam-gitlab')==source and ref(branch)==tip,'Branch changed')
+                  require(remote('https://git.streamboard.info/common/oscam.git')==source==
                           remote('https://github.com/speedy005/oscam-git.git'),'Mirror mismatch')
-                  validate(get(path),repo,base,tip,test)
+                  validate(get(path),repo,base,tip,test,source)
               freshness()
               require([x['sha'] for x in get('git/commits/'+test)['parents']]==[base,tip],'Unexpected parents')
-              try:
-                  policy=get('branches/master/protection')
-              except subprocess.CalledProcessError:
-                  raise RuntimeError('Cannot verify classic branch protection. Rulesets alone are insufficient.') from None
-              require(isinstance(policy.get('required_status_checks'),dict),'No mandatory status checks configured')
-              checks=policy['required_status_checks']
-              required={'Protect .github','build','Workflow validation'} | {'EMU '+v+' '+k for k in ('security','integrity','patch','build')}
-              require(policy.get('required_pull_request_reviews',{}).get('dismiss_stale_reviews') is True,'Stale reviews must be dismissed')
-              require(checks['strict'] and required.issubset(checks['contexts']) and
-                      policy['enforce_admins']['enabled'] and not policy['allow_force_pushes']['enabled'] and
-                      policy['required_pull_request_reviews']['required_approving_review_count']>=1,'Protection incomplete')
-              query='query($name:String!,$n:Int!){repository(owner:"speedy005",name:$name){pullRequest(number:$n){reviewDecision mergeStateStatus}}}'
-              review=api('graphql','-f','query='+query,'-f','name='+repo.split('/')[1],'-F','n='+str(number))
-              require(review['data']['repository']['pullRequest']=={'reviewDecision':'APPROVED','mergeStateStatus':'CLEAN'},'Approval missing')
+              import tempfile
+              with tempfile.TemporaryDirectory() as work:
+                  previous=os.getcwd()
+                  try:
+                      os.chdir(work)
+                      output('git','init','--bare','.')
+                      output('git','fetch','--no-tags','--no-recurse-submodules','https://github.com/'+repo+'.git',
+                             'refs/heads/master:refs/heads/master','refs/heads/oscam-gitlab:refs/heads/upstream',
+                             'refs/heads/'+branch+':refs/heads/proposed')
+                      require([output('git','rev-parse','refs/heads/'+x) for x in ('master','upstream','proposed')]==[base,source,tip],'Stale inputs')
+                      verified=routine(base,source)
+                      require(verified and verified==output('git','rev-parse',tip+'^{tree}')==get('git/commits/'+test)['tree']['sha'],'Unverified integration tree')
+                  finally:
+                      os.chdir(previous)
+              def protection():
+                  rules=get('rules/branches/master')
+                  for rid in {x['ruleset_id'] for x in rules}:
+                      rule=get('rulesets/'+str(rid))
+                      require(rule['enforcement']=='active' and not rule.get('bypass_actors'),'Ruleset bypass')
+                  if v=='802':
+                      require({'pull_request','non_fast_forward','deletion'}<={x['type'] for x in rules},'Master protection missing')
+                  else:
+                      policy=get('branches/master/protection')
+                      require(policy['enforce_admins']['enabled'] and not policy['allow_force_pushes']['enabled'] and
+                              isinstance(policy.get('required_pull_request_reviews'),dict),'Master protection missing')
+                  query='query($name:String!,$n:Int!){repository(owner:"speedy005",name:$name){pullRequest(number:$n){reviewDecision mergeStateStatus isDraft headRefOid baseRefOid}}}'
+                  review=api('graphql','-f','query='+query,'-f','name='+repo.split('/')[1],'-F','n='+str(number))
+                  state=review['data']['repository']['pullRequest']
+                  require(state['reviewDecision'] in (None,'APPROVED') and state['mergeStateStatus']=='CLEAN' and
+                          not state['isDraft'] and state['headRefOid']==tip and state['baseRefOid']==base,'Review or branch protection pending')
+                  return rules
               expected={
                   'workflow-validation':{'Workflow validation','EMU '+v+' workflow validation required'},
                   'build-oscam':{'build','EMU '+v+' ordinary build required'},
                   'merge-gitlab':{'Protect .github','EMU '+v+' protected paths required'},
                   'phase6-observe':{'EMU '+v+' '+k for k in ('security','integrity','patch','build','Phase 6 required')}}
-              effective=get('rules/branches/master')
+              effective=protection()
               contexts={c['context'] for rule in effective if rule['type']=='required_status_checks'
                         and rule['parameters']['strict_required_status_checks_policy']
                         for c in rule['parameters']['required_status_checks'] if c.get('integration_id')==15368}
@@ -141,6 +193,7 @@ jobs:
                   if workflow=='phase6-observe':jobs_ok(rows['jobs'],v,test)
               require(os.environ.get('PHASE6B')=='APPROVED' and os.environ.get('TRUSTED')=='67871007','Phase 6B locked')
               freshness()
+              require(protection()==effective,'Rules changed')
               result=api(root+path+'/merge','--method','PUT','-f','sha='+tip,'-f','merge_method=merge')
               require(result['merged'] is True,'Merge refused')
               merged=oid(result['sha'])
