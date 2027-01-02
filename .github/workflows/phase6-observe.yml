@@ -12,13 +12,13 @@ permissions:
   contents: read
 jobs:
   security:
-    if: (github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'oscam-gitlab' || (github.head_ref == 'integration/r12110-c9239eaa4da8' && github.event.pull_request.number == 12 && github.event.pull_request.head.sha == '0beb12d3141e41fefb8c047f2597511cee17466b' && github.event.pull_request.base.sha == 'd609a84f905eeebd48bdcf0c1daf7ed3383731e1'))) || (github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'review/solo-14dbdfc6f8ce' && github.event.pull_request.user.id == 67871007 && github.event.pull_request.base.sha == '14dbdfc6f8ced97eef85483c32370e4d9db2d384' && github.event.pull_request.head.sha == vars.EMU_803_WORKFLOW_TEST_HEAD)) || (github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'solo/') && github.event.pull_request.user.id == 67871007)
+    if: (github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'oscam-gitlab' || (github.head_ref == 'integration/r12110-c9239eaa4da8' && github.event.pull_request.number == 12 && github.event.pull_request.head.sha == '0beb12d3141e41fefb8c047f2597511cee17466b' && github.event.pull_request.base.sha == 'd609a84f905eeebd48bdcf0c1daf7ed3383731e1'))) || (github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'review/token-3e8386574b38' && github.event.pull_request.user.id == 67871007 && github.event.pull_request.base.sha == '3e8386574b38e2b917a1b5381b9a42f308d45d58' && github.event.pull_request.head.sha == vars.EMU_803_WORKFLOW_TEST_HEAD)) || (github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'solo/') && github.event.pull_request.user.id == 67871007)
     name: EMU 803 security
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
     - name: Validate event and authenticated author ID
-      if: github.head_ref != 'review/solo-14dbdfc6f8ce'
+      if: github.head_ref != 'review/token-3e8386574b38'
       env:
         ID: ${{ vars.EMU_803_TRUSTED_ID }}
         AUTHOR: ${{ github.event.pull_request.user.id }}
@@ -36,7 +36,7 @@ jobs:
         persist-credentials: false
         ref: ${{ github.sha }}
     - name: Restricted observation profile
-      if: github.head_ref != 'review/solo-14dbdfc6f8ce'
+      if: github.head_ref != 'review/token-3e8386574b38'
       shell: bash
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
@@ -274,7 +274,7 @@ jobs:
                 raise
         PY
     - name: Verify isolated workflow security
-      if: github.head_ref == 'review/solo-14dbdfc6f8ce'
+      if: github.head_ref == 'review/token-3e8386574b38'
       shell: bash
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
@@ -283,13 +283,13 @@ jobs:
         set -euo pipefail
         test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
         test "$(git show -s --format=%P HEAD)" = "$BASE $TIP"
-        test "$(git show -s --format=%P "$TIP")" = "14dbdfc6f8ced97eef85483c32370e4d9db2d384"
+        test "$(git show -s --format=%P "$TIP")" = "3e8386574b38e2b917a1b5381b9a42f308d45d58"
         test "$(git rev-parse --is-shallow-repository)" = false
         git merge-base --is-ancestor "$BASE" "$TIP"
         python3 -I - <<'PY'
         import os,subprocess
         def git(*a):return subprocess.check_output(['git',*a])
-        allow={b'.github/workflows/'+f+b'.yml' for f in b'merge-gitlab merge-reviewed phase6-observe sync-gitlab'.split()}
+        allow={b'.github/workflows/'+f+b'.yml' for f in b'merge-gitlab merge-reviewed phase6-observe'.split()}
         base,tip=os.environ['BASE'],os.environ['TIP']
         for rev in [tip,'HEAD']:
             paths=set(git('diff','--no-renames','--name-only','-z',base,rev).split(b'\0')[:-1])
@@ -313,7 +313,7 @@ jobs:
         persist-credentials: false
         ref: ${{ github.sha }}
     - shell: bash
-      if: github.head_ref != 'review/solo-14dbdfc6f8ce'
+      if: github.head_ref != 'review/token-3e8386574b38'
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
         TIP: ${{ github.event.pull_request.head.sha }}
@@ -339,11 +339,11 @@ jobs:
         verify https://github.com/speedy005/oscam-git.git master "$TIP"
         verify https://git.streamboard.info/common/oscam.git master "$TIP"
     - name: Validated merge ${{ github.sha }}
-      if: github.head_ref != 'review/solo-14dbdfc6f8ce'
+      if: github.head_ref != 'review/token-3e8386574b38'
       shell: bash
       run: 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'
     - name: Verify isolated workflow integrity
-      if: github.head_ref == 'review/solo-14dbdfc6f8ce'
+      if: github.head_ref == 'review/token-3e8386574b38'
       shell: bash
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
@@ -366,7 +366,7 @@ jobs:
         persist-credentials: false
         ref: ${{ github.sha }}
     - shell: bash
-      if: github.head_ref != 'review/solo-14dbdfc6f8ce'
+      if: github.head_ref != 'review/token-3e8386574b38'
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
         TIP: ${{ github.event.pull_request.head.sha }}
@@ -391,7 +391,7 @@ jobs:
         git apply --cached --reverse "$file"
         git diff --cached --quiet "$TIP" --
     - name: Verify isolated workflow patch
-      if: github.head_ref == 'review/solo-14dbdfc6f8ce'
+      if: github.head_ref == 'review/token-3e8386574b38'
       shell: bash
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
@@ -420,7 +420,7 @@ jobs:
         persist-credentials: false
         ref: ${{ github.sha }}
     - name: Run CW cycle regression suite
-      if: github.head_ref != 'review/solo-14dbdfc6f8ce'
+      if: github.head_ref != 'review/token-3e8386574b38'
       shell: bash
       run: |
         set -euo pipefail
@@ -436,7 +436,7 @@ jobs:
         grep -E '^core: CW cycle check +\[OK\]' "$RUNNER_TEMP/cycle-suite.log"
         grep -F 'Summary: 0 failure(s)' "$RUNNER_TEMP/cycle-suite.log"
     - shell: bash
-      if: github.head_ref != 'review/solo-14dbdfc6f8ce'
+      if: github.head_ref != 'review/token-3e8386574b38'
       run: |
         set -euo pipefail
         set -euo pipefail
@@ -479,7 +479,7 @@ jobs:
         for p in bins:print(hashlib.sha256(p.read_bytes()).hexdigest())
         PY
     - name: Verify isolated workflow build
-      if: github.head_ref == 'review/solo-14dbdfc6f8ce'
+      if: github.head_ref == 'review/token-3e8386574b38'
       shell: bash
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
