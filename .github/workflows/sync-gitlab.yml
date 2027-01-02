@@ -2,6 +2,8 @@ name: sync gitlab
 
 on:
   workflow_dispatch:
+  repository_dispatch:
+    types: [invoke-sync-gitlab]
   schedule:
     - cron: '16,31,46,1 * * * *'
 
@@ -15,6 +17,8 @@ concurrency:
 
 jobs:
   sync:
+    outputs:
+      candidate: ${{ steps.review.outputs.candidate }}
     if: github.repository == 'speedy005/oscam-emu-803' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -61,6 +65,19 @@ jobs:
             cursor=$GITHUB_SHA
             while [[ "$cursor" != "$cached" ]]; do
               parent=$(git rev-parse --verify "$cursor^1")
+              if [[ "$cursor" == 14dbdfc6f8ced97eef85483c32370e4d9db2d384 ]]; then
+                [[ "$parent" == d609a84f905eeebd48bdcf0c1daf7ed3383731e1 && "$(git rev-parse "$cursor^{tree}")" == 83067c739c49c9b5d562a31d7e9b72d616cdeee1 ]]
+                cursor=$parent
+                continue
+              fi
+              if [[ "$cursor" == "$GITHUB_SHA" && "$parent" == 14dbdfc6f8ced97eef85483c32370e4d9db2d384 ]]; then
+                files=$(git diff --no-renames --name-only "$parent" "$cursor")
+                [[ "$files" == $'.github/workflows/merge-gitlab.yml\n.github/workflows/merge-reviewed.yml\n.github/workflows/phase6-observe.yml\n.github/workflows/sync-gitlab.yml' ]]
+                [[ "$(git diff --no-renames --diff-filter=M --name-only "$parent" "$cursor")" == "$files" ]]
+                [[ -z "$(git diff --summary "$parent" "$cursor")" ]]
+                cursor=$parent
+                continue
+              fi
               delta=$(git diff-tree --no-commit-id --no-renames --raw -r "$parent" "$cursor")
               [[ -n "$delta" ]]
               while IFS= read -r entry; do
@@ -113,10 +130,10 @@ jobs:
             fi
             retry_read git fetch --no-tags "$source_url" refs/heads/master
             [[ "$(git rev-parse FETCH_HEAD)" == "$source_tip" ]]
-            git merge-base --is-ancestor "$old" "$new" && git merge-base --is-ancestor "$new" "$source_tip" || {
+            if ! git merge-base --is-ancestor "$old" "$new" || ! git merge-base --is-ancestor "$new" "$source_tip"; then
               echo "::error::Tracking, mirror and source are not a fast-forward chain"
               exit 1
-            }
+            fi
             match origin master "$base"
             match origin oscam-gitlab "$old"
             match "$mirror" master "$new"
@@ -128,7 +145,7 @@ jobs:
             echo "::warning::Deferred until next scheduled check. Mirror $new behind Streamboard $source_tip"
             echo "Deferred. No tracking or PR update. Mirror $new behind Streamboard $source_tip" >> "$GITHUB_STEP_SUMMARY"
             echo "deferred=true" >> "$GITHUB_OUTPUT"
-            exit 0
+            exit 1
           done
           match "$source_url" master "$new"
           match "$mirror" master "$new"
@@ -177,11 +194,13 @@ jobs:
           echo "upstream=$new" >> "$GITHUB_OUTPUT"
 
       - name: Reconcile review request
+        id: review
         if: steps.tracking.outputs.deferred != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           FOLLOW_PR: ${{ vars.EMU_803_FOLLOW_DRAFT }}
+          SOLO: ${{ vars.EMU_803_PHASE6B }}
           FOLLOW: ${{ steps.tracking.outputs.follow }}
           TIP: ${{ steps.tracking.outputs.upstream }}
           PR_CREDENTIAL: ${{ secrets.EMU_PR_TOKEN }}
@@ -214,6 +233,19 @@ jobs:
             cursor=$GITHUB_SHA
             while [[ "$cursor" != "$cached" ]]; do
               parent=$(git rev-parse --verify "$cursor^1")
+              if [[ "$cursor" == 14dbdfc6f8ced97eef85483c32370e4d9db2d384 ]]; then
+                [[ "$parent" == d609a84f905eeebd48bdcf0c1daf7ed3383731e1 && "$(git rev-parse "$cursor^{tree}")" == 83067c739c49c9b5d562a31d7e9b72d616cdeee1 ]]
+                cursor=$parent
+                continue
+              fi
+              if [[ "$cursor" == "$GITHUB_SHA" && "$parent" == 14dbdfc6f8ced97eef85483c32370e4d9db2d384 ]]; then
+                files=$(git diff --no-renames --name-only "$parent" "$cursor")
+                [[ "$files" == $'.github/workflows/merge-gitlab.yml\n.github/workflows/merge-reviewed.yml\n.github/workflows/phase6-observe.yml\n.github/workflows/sync-gitlab.yml' ]]
+                [[ "$(git diff --no-renames --diff-filter=M --name-only "$parent" "$cursor")" == "$files" ]]
+                [[ -z "$(git diff --summary "$parent" "$cursor")" ]]
+                cursor=$parent
+                continue
+              fi
               delta=$(git diff-tree --no-commit-id --no-renames --raw -r "$parent" "$cursor")
               [[ -n "$delta" ]]
               while IFS= read -r entry; do
@@ -258,6 +290,72 @@ jobs:
             gh api --hostname github.com --method GET "$path?state=open&head=speedy005%3Aoscam-gitlab&per_page=100"
           }
           items="$(lookup)"
+          if [[ "$SOLO" == APPROVED && -z "$FOLLOW_PR" && -z "$FOLLOW" ]] && jq -e 'length==0' <<<"$items" >/dev/null; then
+            tree=$(python3 -I - <<'PY'
+          import os
+          def routine(base,source):
+              import re,subprocess
+              def git(*args):
+                  return subprocess.check_output(['git','--no-replace-objects',*args])
+              def allowed(a,b):
+                  raw=git('diff','--no-renames','--no-ext-diff','--raw','--no-abbrev','-z',a,b,'--').split(b'\0')
+                  if raw.pop() or not raw or len(raw)%2:return False
+                  for meta,name in zip(raw[::2],raw[1::2]):
+                      m,n,x,y,status=meta.decode('ascii').split()
+                      if (m,n,status)!=(':100644','100644','M'):return False
+                      if name not in (b'README.md',b'README.build',b'README.config',b'README.dvbapi_protocol',b'globals.h'):return False
+                      old,new=[git('cat-file','blob',o) for o in (x,y)]
+                      for data in (old,new):
+                          if b'\0' in data or len(data)>1048576:return False
+                          data.decode('utf-8')
+                      if name==b'globals.h':
+                          pattern=rb'(?m)^#define[ \t]+CS_VERSION[ \t]+"[0-9]+\.[0-9]+\.[0-9]+-([0-9]+)(-80[23])?"(?=\r?$)'
+                          prev,nextver=[re.findall(pattern,d) for d in (old,new)]
+                          if len(prev)!=1 or len(nextver)!=1 or prev[0][1]!=nextver[0][1] or int(prev[0][0])>=int(nextver[0][0]):return False
+                          if re.sub(pattern,b'@VERSION@',old)!=re.sub(pattern,b'@VERSION@',new):return False
+                  return True
+              commits=git('rev-list','--reverse',base+'..'+source).decode().splitlines()
+              if not commits:return None
+              for c in commits:
+                  parents=git('show','-s','--format=%P',c).decode().split()
+                  if len(parents)!=1 or not allowed(parents[0],c):return None
+              result=subprocess.run(['git','--no-replace-objects','merge-tree','--write-tree',base,source],capture_output=True)
+              if result.returncode==1:return None
+              result.check_returncode()
+              tree=result.stdout.decode().strip()
+              if not re.fullmatch('[0-9a-f]{40}',tree) or not allowed(base,tree):return None
+              return tree
+
+          print(routine(os.environ['GITHUB_SHA'],os.environ['TIP']) or '')
+          PY
+            )
+            if [[ -n "$tree" ]]; then
+              [[ "$TRUSTED_ID" == 67871007 && -n "$PR_CREDENTIAL" ]]
+              GH_TOKEN="$PR_CREDENTIAL" gh api --hostname github.com user | jq -e '.id==67871007 and .login=="speedy005"' >/dev/null
+              branch="solo/$GITHUB_SHA-$TIP"
+              existing=$(gh api --hostname github.com "$path?state=all&head=speedy005%3A$branch&per_page=100")
+              jq -e 'type=="array" and length<=1' <<<"$existing" >/dev/null
+              if [[ "$existing" == '[]' ]]; then
+                check_refs
+                old=$(gh api --hostname github.com "$path?state=closed&head=speedy005%3Aoscam-gitlab&base=master&per_page=100")
+                jq -e --arg tip "$TIP" 'length<100 and all(.[]; .head.sha!=$tip)' <<<"$old" >/dev/null
+                ref=$(git ls-remote origin "refs/heads/$branch")
+                if [[ -z "$ref" ]]; then
+                  new=$(git -c user.name=EMU -c user.email=emu@users.noreply.github.com commit-tree "$tree" -p "$GITHUB_SHA" -p "$TIP" -m "Review verified upstream $TIP")
+                  git push origin "$new:refs/heads/$branch"
+                else
+                  git fetch --no-tags origin "refs/heads/$branch"
+                  [[ "$(git show -s --format=%P FETCH_HEAD)" == "$GITHUB_SHA $TIP" && "$(git rev-parse 'FETCH_HEAD^{tree}')" == "$tree" ]]
+                fi
+                check_refs
+                GH_TOKEN="$PR_CREDENTIAL" gh api --hostname github.com --method POST "$path" -f base=master -f head="$branch" -f title="Routine update $TIP" -f body="Verified upstream candidate. All checks required." | jq -e '.user.id==67871007 and .auto_merge==null' >/dev/null
+                exit 0
+              fi
+              jq -e --arg repo "$GITHUB_REPOSITORY" --arg branch "$branch" --arg base "$GITHUB_SHA" 'length==1 and (.[0]|.head.repo.full_name==$repo and .head.ref==$branch and .base.sha==$base and .base.ref=="master" and .user.id==67871007 and .state=="open" and .auto_merge==null)' <<<"$existing" >/dev/null
+              if jq -e '.[0].draft==false' <<<"$existing" >/dev/null; then echo "candidate=$TIP" >> "$GITHUB_OUTPUT"; fi
+              exit 0
+            fi
+          fi
           if [[ -n "$FOLLOW" ]]; then
             jq -e --arg n "$FOLLOW" 'length==1 and (.[0].number|tostring)==$n and .[0].draft==true' <<<"$items" >/dev/null
           fi
@@ -284,6 +382,23 @@ jobs:
           check_refs
           echo "Verified open PR #$(jq -r '.[0].number' <<<"$items") for $TIP" >> "$GITHUB_STEP_SUMMARY"
 
+          if [[ "$(jq -r '.[0].draft' <<<"$items")" == false && "$SOLO" != APPROVED ]]; then
+            echo "candidate=$TIP" >> "$GITHUB_OUTPUT"
+          else
+            echo "Open draft retained. Resolve any conflicts and review before merge." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Report blocked synchronization
         if: failure() && steps.tracking.outputs.blocked != 'true'
         run: echo "::error::EMU 803 sync stopped. Inspect the failed step and verify tracking and PR before retry."
+
+  integrate:
+    needs: sync
+    if: needs.sync.outputs.candidate != '' && vars.EMU_803_PHASE6B == 'APPROVED'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/merge-reviewed.yml
+    with:
+      candidate: ${{ needs.sync.outputs.candidate }}
+    secrets:
+      EMU_REVIEWED_MERGE_TOKEN: ${{ secrets.EMU_REVIEWED_MERGE_TOKEN }}

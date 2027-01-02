@@ -1,0 +1,258 @@
+name: Merge reviewed EMU 803
+on:
+  workflow_dispatch:
+    inputs:
+      verify_only:
+        description: Check read permissions only
+        type: boolean
+        default: true
+        required: true
+  workflow_call:
+    inputs:
+      candidate:
+        required: true
+        type: string
+    secrets:
+      EMU_REVIEWED_MERGE_TOKEN:
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: reviewed-emu-merge
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_only == true && github.ref == 'refs/heads/master' && github.repository == 'speedy005/oscam-emu-803' && github.actor_id == '67871007'
+    runs-on: ubuntu-latest
+    environment: emu-reviewed-merge
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - name: Verify read access without changing repository state
+        env:
+          GH_TOKEN: ${{ secrets.EMU_REVIEWED_MERGE_TOKEN }}
+        shell: bash
+        run: |
+          python3 -IB - <<'PYTHON'
+          import os,json,subprocess
+          def require(ok,reason):
+              if not ok:raise SystemExit(reason)
+          def read(endpoint,*args):
+              result=subprocess.run(['gh','api','--hostname','github.com',endpoint,*args],capture_output=True,timeout=30)
+              require(result.returncode==0,'Read access denied or API unavailable: '+endpoint.split('?')[0])
+              try:return json.loads(result.stdout)
+              except ValueError:raise SystemExit('Invalid API response')
+          repo=os.environ['GITHUB_REPOSITORY']
+          require(bool(os.environ.get('GH_TOKEN')),'Missing environment secret')
+          require(read('user')['id']==67871007,'Unexpected token owner')
+          def get(path):return read('repos/'+repo+'/'+path)
+          require(get('git/ref/heads/master')['object']['sha']==os.environ['GITHUB_SHA'],'Unexpected master')
+          require(get('actions/workflows/merge-reviewed.yml')['state']=='active','Workflow unavailable')
+          require(isinstance(get('pulls?per_page=1'),list),'PR read failed')
+          query='query($name:String!){repository(owner:"speedy005",name:$name){viewerPermission}}'
+          view=read('graphql','-f','query='+query,'-f','name='+repo.split('/')[1])
+          require(view['data']['repository']['viewerPermission'] in ('ADMIN','MAINTAIN','WRITE'),'Owner role insufficient')
+          rules=get('rules/branches/master')
+          if repo=='speedy005/oscam-emu-803':
+              classic=get('branches/master/protection')
+              require(classic['enforce_admins']['enabled'] is True and classic['allow_force_pushes']['enabled'] is False
+                      and isinstance(classic['required_pull_request_reviews'],dict),'Classic protection not verified')
+          else:
+              require({'pull_request','non_fast_forward','deletion'}<={x['type'] for x in rules},'Master protection missing')
+          checks={c['context'] for x in rules if x['type']=='required_status_checks' and x['parameters']['strict_required_status_checks_policy'] is True
+                  for c in x['parameters']['required_status_checks'] if c['integration_id']==15368}
+          require(set(['EMU 803 Phase 6 required', 'EMU 803 build', 'EMU 803 integrity', 'EMU 803 ordinary build required', 'EMU 803 patch', 'EMU 803 protected paths required', 'EMU 803 security', 'EMU 803 workflow validation required', 'Protect .github', 'Workflow validation', 'build'])<=checks,'Required checks not verified')
+          for rid in {x['ruleset_id'] for x in rules}:
+              rule=get('rulesets/'+str(rid))
+              require(rule.get('enforcement')=='active' and rule.get('bypass_actors')==[], 'Ruleset inactive, bypass present or bypass data unavailable')
+          print('Read checks passed. Token write permission was not tested.')
+          PYTHON
+  merge:
+    if: (github.event_name != 'workflow_dispatch' || inputs.verify_only == false) && github.repository == 'speedy005/oscam-emu-803' && github.ref == 'refs/heads/master' && vars.EMU_803_PHASE6B == 'APPROVED'
+    runs-on: ubuntu-latest
+    environment: emu-reviewed-merge
+    timeout-minutes: 10
+    steps:
+      - name: Check protected PR and merge through GitHub
+        env:
+          GH_TOKEN: ${{ secrets.EMU_REVIEWED_MERGE_TOKEN }}
+          CANDIDATE: ${{ inputs.candidate }}
+          PHASE6B: ${{ vars.EMU_803_PHASE6B }}
+          TRUSTED: ${{ vars.EMU_803_TRUSTED_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -IB - <<'PYTHON'
+          """Trusted master workflow only. Never check out PR code with the merge token."""
+          import json, os, re, subprocess
+
+          def require(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
+
+          def oid(value):
+              require(isinstance(value,str) and re.fullmatch('[a-f0-9]{40}',value),'Invalid object ID')
+              return value
+
+          def output(*args):
+              return subprocess.check_output(args,timeout=45,text=True).strip()
+
+          def api(path,*args):
+              return json.loads(output('gh','api','--hostname','github.com',path,*args))
+
+          def remote(url):
+              sha,ref=output('git','ls-remote','--exit-code',url,'refs/heads/master').split()
+              require(ref=='refs/heads/master','Unexpected branch')
+              return oid(sha)
+
+          def validate(p,repo,base,tip,test,source):
+              require(p['state']=='open' and p['draft'] is False and p['auto_merge'] is None,'Review required')
+              require(p['user']['id']==67871007 and p['mergeable'] is True and p['mergeable_state']=='clean','PR blocked or conflicted')
+              for key,branch,sha in [('base','master',base),('head','solo/'+base+'-'+source,tip)]:
+                  row=p[key]
+                  require((row['repo']['full_name'],row['ref'],row['sha'])==(repo,branch,sha),'Branch or identity changed')
+              require(p['merge_commit_sha']==test,'Test merge changed')
+
+          def jobs_ok(rows,variant,test):
+              expected={'EMU '+variant+' '+x for x in ('security','integrity','build','patch','Phase 6 required')}
+              require(len(rows)==len(expected) and {r['name'] for r in rows}==expected,'Unexpected Phase 6A jobs')
+              require(all(r['status']=='completed' and r['conclusion']=='success' for r in rows),'Incomplete Phase 6A')
+              require(any(s['name']=='Validated merge '+test and s['conclusion']=='success'
+                          for j in rows if j['name'].endswith(' integrity') for s in j['steps']),'Stale evidence')
+
+          def routine(base,source):
+              import re,subprocess
+              def git(*args):
+                  return subprocess.check_output(['git','--no-replace-objects',*args])
+              def allowed(a,b):
+                  raw=git('diff','--no-renames','--no-ext-diff','--raw','--no-abbrev','-z',a,b,'--').split(b'\0')
+                  if raw.pop() or not raw or len(raw)%2:return False
+                  for meta,name in zip(raw[::2],raw[1::2]):
+                      m,n,x,y,status=meta.decode('ascii').split()
+                      if (m,n,status)!=(':100644','100644','M'):return False
+                      if name not in (b'README.md',b'README.build',b'README.config',b'README.dvbapi_protocol',b'globals.h'):return False
+                      old,new=[git('cat-file','blob',o) for o in (x,y)]
+                      for data in (old,new):
+                          if b'\0' in data or len(data)>1048576:return False
+                          data.decode('utf-8')
+                      if name==b'globals.h':
+                          pattern=rb'(?m)^#define[ \t]+CS_VERSION[ \t]+"[0-9]+\.[0-9]+\.[0-9]+-([0-9]+)(-80[23])?"(?=\r?$)'
+                          prev,nextver=[re.findall(pattern,d) for d in (old,new)]
+                          if len(prev)!=1 or len(nextver)!=1 or prev[0][1]!=nextver[0][1] or int(prev[0][0])>=int(nextver[0][0]):return False
+                          if re.sub(pattern,b'@VERSION@',old)!=re.sub(pattern,b'@VERSION@',new):return False
+                  return True
+              commits=git('rev-list','--reverse',base+'..'+source).decode().splitlines()
+              if not commits:return None
+              for c in commits:
+                  parents=git('show','-s','--format=%P',c).decode().split()
+                  if len(parents)!=1 or not allowed(parents[0],c):return None
+              result=subprocess.run(['git','--no-replace-objects','merge-tree','--write-tree',base,source],capture_output=True)
+              if result.returncode==1:return None
+              result.check_returncode()
+              tree=result.stdout.decode().strip()
+              if not re.fullmatch('[0-9a-f]{40}',tree) or not allowed(base,tree):return None
+              return tree
+
+          def main():
+              repo=os.environ['GITHUB_REPOSITORY']
+              v={'speedy005/oscam-emu-new':'802','speedy005/oscam-emu-803':'803'}[repo]
+              require(os.environ['GITHUB_REF']=='refs/heads/master','Default branch required')
+              root='repos/'+repo+'/'
+              def get(path):return api(root+path)
+              def ref(branch):return oid(get('git/ref/heads/'+branch)['object']['sha'])
+              base=oid(os.environ['GITHUB_SHA'])
+              source=ref('oscam-gitlab')
+              branch='solo/'+base+'-'+source
+              if os.environ.get('CANDIDATE'):
+                  require(oid(os.environ['CANDIDATE'])==source,'Sync candidate changed')
+              prs=get('pulls?state=open&base=master&head=speedy005:'+branch)
+              if not prs:
+                  print('No automatic candidate')
+                  return
+              tip=ref(branch)
+              require([x['sha'] for x in get('git/commits/'+tip)['parents']]==[base,source],'Unexpected integration')
+              require(len(prs)==1,'Ambiguous PR')
+              number=int(prs[0]['number'])
+              path='pulls/'+str(number)
+              p=get(path)
+              if p['draft']:
+                  print('::notice::Draft requires manual review',number)
+                  return
+              if p['mergeable'] is False:
+                  print('::warning::Conflict requires resolution in PR',number)
+                  return
+              if p['mergeable'] is None or p['mergeable_state'] in ('blocked','behind','unstable'):
+                  print('::notice::Awaiting checks, current base or review for PR',number)
+                  return
+              test=oid(p['merge_commit_sha'])
+              def freshness():
+                  require(ref('master')==base and ref('oscam-gitlab')==source and ref(branch)==tip,'Branch changed')
+                  require(remote('https://git.streamboard.info/common/oscam.git')==source==
+                          remote('https://github.com/speedy005/oscam-git.git'),'Mirror mismatch')
+                  validate(get(path),repo,base,tip,test,source)
+              freshness()
+              require([x['sha'] for x in get('git/commits/'+test)['parents']]==[base,tip],'Unexpected parents')
+              import tempfile
+              with tempfile.TemporaryDirectory() as work:
+                  previous=os.getcwd()
+                  try:
+                      os.chdir(work)
+                      output('git','init','--bare','.')
+                      output('git','fetch','--no-tags','--no-recurse-submodules','https://github.com/'+repo+'.git',
+                             'refs/heads/master:refs/heads/master','refs/heads/oscam-gitlab:refs/heads/upstream',
+                             'refs/heads/'+branch+':refs/heads/proposed')
+                      require([output('git','rev-parse','refs/heads/'+x) for x in ('master','upstream','proposed')]==[base,source,tip],'Stale inputs')
+                      verified=routine(base,source)
+                      require(verified and verified==output('git','rev-parse',tip+'^{tree}')==get('git/commits/'+test)['tree']['sha'],'Unverified integration tree')
+                  finally:
+                      os.chdir(previous)
+              def protection():
+                  rules=get('rules/branches/master')
+                  for rid in {x['ruleset_id'] for x in rules}:
+                      rule=get('rulesets/'+str(rid))
+                      require(rule['enforcement']=='active' and rule.get('bypass_actors')==[],'Ruleset bypass or missing bypass data')
+                  if v=='802':
+                      require({'pull_request','non_fast_forward','deletion'}<={x['type'] for x in rules},'Master protection missing')
+                  else:
+                      policy=get('branches/master/protection')
+                      require(policy['enforce_admins']['enabled'] and policy['allow_force_pushes']['enabled'] is False and
+                              isinstance(policy.get('required_pull_request_reviews'),dict),'Master protection missing')
+                  query='query($name:String!,$n:Int!){repository(owner:"speedy005",name:$name){pullRequest(number:$n){reviewDecision mergeStateStatus isDraft headRefOid baseRefOid}}}'
+                  review=api('graphql','-f','query='+query,'-f','name='+repo.split('/')[1],'-F','n='+str(number))
+                  state=review['data']['repository']['pullRequest']
+                  require(state['reviewDecision'] in (None,'APPROVED') and state['mergeStateStatus']=='CLEAN' and
+                          not state['isDraft'] and state['headRefOid']==tip and state['baseRefOid']==base,'Review or branch protection pending')
+                  return rules
+              expected={
+                  'workflow-validation':{'Workflow validation','EMU '+v+' workflow validation required'},
+                  'build-oscam':{'build','EMU '+v+' ordinary build required'},
+                  'merge-gitlab':{'Protect .github','EMU '+v+' protected paths required'},
+                  'phase6-observe':{'EMU '+v+' '+k for k in ('security','integrity','patch','build','Phase 6 required')}}
+              effective=protection()
+              contexts={c['context'] for rule in effective if rule['type']=='required_status_checks'
+                        and rule['parameters']['strict_required_status_checks_policy']
+                        for c in rule['parameters']['required_status_checks'] if c.get('integration_id')==15368}
+              require(set.union(*expected.values())<=contexts,'Mandatory checks changed')
+              for workflow in expected:
+                  runs=get('actions/workflows/'+workflow+'.yml/runs?event=pull_request&head_sha='+tip+'&per_page=30')['workflow_runs']
+                  run=next(r for r in runs if any(x['number']==number for x in r['pull_requests']))
+                  require(run['head_sha']==tip and run['status']=='completed' and run['conclusion']=='success' and
+                          run['path']=='.github/workflows/'+workflow+'.yml','Workflow incomplete')
+                  rows=get('actions/runs/'+str(run['id'])+'/attempts/'+str(run['run_attempt'])+'/jobs?per_page=100')
+                  require(0<len(rows['jobs'])==rows['total_count'] and all(j['conclusion']=='success' for j in rows['jobs']),'Job incomplete')
+                  require(len(rows['jobs'])==len(expected[workflow]) and
+                          {j['name'] for j in rows['jobs']}==expected[workflow],'Unexpected or missing job')
+                  if workflow=='phase6-observe':jobs_ok(rows['jobs'],v,test)
+              require(os.environ.get('PHASE6B')=='APPROVED' and os.environ.get('TRUSTED')=='67871007','Phase 6B locked')
+              freshness()
+              require(protection()==effective,'Rules changed')
+              result=api(root+path+'/merge','--method','PUT','-f','sha='+tip,'-f','merge_method=merge')
+              require(result['merged'] is True,'Merge refused')
+              merged=oid(result['sha'])
+              commit=get('git/commits/'+merged)
+              require(ref('master')==merged and [x['sha'] for x in commit['parents']]==[base,tip] and
+                      commit['tree']==get('git/commits/'+test)['tree'],'Post-merge verification failed')
+              print('Verified',merged)
+
+          if __name__=='__main__':main()
+          PYTHON

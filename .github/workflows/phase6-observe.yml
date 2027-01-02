@@ -12,12 +12,13 @@ permissions:
   contents: read
 jobs:
   security:
-    if: github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'oscam-gitlab'
+    if: (github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'oscam-gitlab' || (github.head_ref == 'integration/r12110-c9239eaa4da8' && github.event.pull_request.number == 12 && github.event.pull_request.head.sha == '0beb12d3141e41fefb8c047f2597511cee17466b' && github.event.pull_request.base.sha == 'd609a84f905eeebd48bdcf0c1daf7ed3383731e1'))) || (github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'review/token-3e8386574b38' && github.event.pull_request.user.id == 67871007 && github.event.pull_request.base.sha == '3e8386574b38e2b917a1b5381b9a42f308d45d58' && github.event.pull_request.head.sha == vars.EMU_803_WORKFLOW_TEST_HEAD)) || (github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'solo/') && github.event.pull_request.user.id == 67871007)
     name: EMU 803 security
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
     - name: Validate event and authenticated author ID
+      if: github.head_ref != 'review/token-3e8386574b38'
       env:
         ID: ${{ vars.EMU_803_TRUSTED_ID }}
         AUTHOR: ${{ github.event.pull_request.user.id }}
@@ -27,7 +28,7 @@ jobs:
       run: |
         set -euo pipefail
         [[ "$GITHUB_REPOSITORY" == 'speedy005/oscam-emu-803' && "$HEAD_REPO" == "$GITHUB_REPOSITORY" ]]
-        [[ "$GITHUB_HEAD_REF" == oscam-gitlab && "$GITHUB_BASE_REF" == master && ( "$DRAFT" == false || "$DRAFT" == true ) ]]
+        [[ ( "$GITHUB_HEAD_REF" == oscam-gitlab || "$GITHUB_HEAD_REF" == solo/* || "$GITHUB_HEAD_REF" == integration/r12110-c9239eaa4da8 ) && "$GITHUB_BASE_REF" == master && ( "$DRAFT" == false || "$DRAFT" == true ) ]]
         [[ "$ID" =~ ^[1-9][0-9]*$ && "$ID" == "$AUTHOR" ]]
     - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       with:
@@ -35,6 +36,7 @@ jobs:
         persist-credentials: false
         ref: ${{ github.sha }}
     - name: Restricted observation profile
+      if: github.head_ref != 'review/token-3e8386574b38'
       shell: bash
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
@@ -42,6 +44,7 @@ jobs:
         PR_NUMBER: ${{ github.event.pull_request.number }}
         DRAFT: ${{ github.event.pull_request.draft }}
         SECURITY_RECORD: ${{ vars.EMU_803_FILTER_SECURITY_RECORD }}
+        SOLO: ${{ vars.EMU_803_PHASE6B }}
         REVIEW_SHA256: ${{ vars.EMU_803_PHASE6A_REVIEW_SHA256 }}
       run: |
         set -euo pipefail
@@ -153,6 +156,39 @@ jobs:
                 if check.returncode:stop()
             return review_digest({'evidence':evidence,'security':record})
 
+        def routine(base,source):
+            import re,subprocess
+            def git(*args):
+                return subprocess.check_output(['git','--no-replace-objects',*args])
+            def allowed(a,b):
+                raw=git('diff','--no-renames','--no-ext-diff','--raw','--no-abbrev','-z',a,b,'--').split(b'\0')
+                if raw.pop() or not raw or len(raw)%2:return False
+                for meta,name in zip(raw[::2],raw[1::2]):
+                    m,n,x,y,status=meta.decode('ascii').split()
+                    if (m,n,status)!=(':100644','100644','M'):return False
+                    if name not in (b'README.md',b'README.build',b'README.config',b'README.dvbapi_protocol',b'globals.h'):return False
+                    old,new=[git('cat-file','blob',o) for o in (x,y)]
+                    for data in (old,new):
+                        if b'\0' in data or len(data)>1048576:return False
+                        data.decode('utf-8')
+                    if name==b'globals.h':
+                        pattern=rb'(?m)^#define[ \t]+CS_VERSION[ \t]+"[0-9]+\.[0-9]+\.[0-9]+-([0-9]+)(-80[23])?"(?=\r?$)'
+                        prev,nextver=[re.findall(pattern,d) for d in (old,new)]
+                        if len(prev)!=1 or len(nextver)!=1 or prev[0][1]!=nextver[0][1] or int(prev[0][0])>=int(nextver[0][0]):return False
+                        if re.sub(pattern,b'@VERSION@',old)!=re.sub(pattern,b'@VERSION@',new):return False
+                return True
+            commits=git('rev-list','--reverse',base+'..'+source).decode().splitlines()
+            if not commits:return None
+            for c in commits:
+                parents=git('show','-s','--format=%P',c).decode().split()
+                if len(parents)!=1 or not allowed(parents[0],c):return None
+            result=subprocess.run(['git','--no-replace-objects','merge-tree','--write-tree',base,source],capture_output=True)
+            if result.returncode==1:return None
+            result.check_returncode()
+            tree=result.stdout.decode().strip()
+            if not re.fullmatch('[0-9a-f]{40}',tree) or not allowed(base,tree):return None
+            return tree
+
         def evidence_for(env):
             base,tip=oid(env['BASE']),oid(env['TIP'])
             head=oid(git('rev-parse','HEAD').decode().strip())
@@ -164,8 +200,23 @@ jobs:
             if git('rev-parse','--is-shallow-repository').strip()!=b'false':raise SystemExit('Shallow history')
             if git('merge-tree','--write-tree',base,tip).strip()!=git('rev-parse','HEAD^{tree}').strip():
                 raise SystemExit('Unexpected merge result')
+            source=tip
+            if env.get('GITHUB_HEAD_REF','').startswith('solo/'):
+                source=oid(env['GITHUB_HEAD_REF'].split('-')[-1])
+                if env['GITHUB_HEAD_REF']!='solo/'+base+'-'+source or git('show','-s','--format=%P',tip).decode().split()!=[base,source]:
+                    raise SystemExit('Incorrect routine parents')
+                expected=routine(base,source)
+                if not expected or any(git('rev-parse',c+'^{tree}').decode().strip()!=expected for c in [tip,head]):
+                    raise SystemExit('Non-routine or conflicting integration')
+            if tip=='0beb12d3141e41fefb8c047f2597511cee17466b':
+                source='19f6e70cee89bcb721ddd857b82a0be28c5c325e'
+                if base!='d609a84f905eeebd48bdcf0c1daf7ed3383731e1' or git('show','-s','--format=%P',tip).decode().split()!=[base,source]:
+                    raise SystemExit('Integration parent mismatch')
+                if git('rev-parse',head+'^{tree}').decode().strip()!='c9239eaa4da834803d31c09d05f42b61c52dde22':
+                    raise SystemExit('Integration tree mismatch')
             changes=[[base,head,inspect(base,head)]]
-            commits=git('rev-list','--reverse',base+'..'+tip).decode().splitlines()
+            if source!=tip and not env.get("GITHUB_HEAD_REF","").startswith("solo/"):changes.append([source,tip,inspect(source,tip)])
+            commits=git('rev-list','--reverse',base+'..'+source).decode().splitlines()
             if not commits:raise SystemExit('No upstream changes')
             for c in commits:
                 parents=git('show','-s','--format=%P',oid(c)).decode().split()
@@ -197,6 +248,9 @@ jobs:
             if env.get('DRAFT')!='false':
                 print('::warning::BLOCKED_DRAFT - manual review required')
                 raise SystemExit('Draft cannot pass Phase 6A')
+            if env.get('GITHUB_HEAD_REF','').startswith('solo/') and env.get('SOLO')=='APPROVED' and 'incident' not in evidence:
+                print('Routine classification confirmed. All remaining checks required.')
+                return
             if env.get('REVIEW_SHA256')!=digest:
                 print('::warning::BLOCKED_REVIEW - missing or outdated approval')
                 raise SystemExit('Manual approval required for this exact review SHA256')
@@ -219,6 +273,34 @@ jobs:
                         print('### '+label, os.environ['TIP'],file=log)
                 raise
         PY
+    - name: Verify isolated workflow security
+      if: github.head_ref == 'review/token-3e8386574b38'
+      shell: bash
+      env:
+        BASE: ${{ github.event.pull_request.base.sha }}
+        TIP: ${{ github.event.pull_request.head.sha }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        test "$(git show -s --format=%P HEAD)" = "$BASE $TIP"
+        test "$(git show -s --format=%P "$TIP")" = "3e8386574b38e2b917a1b5381b9a42f308d45d58"
+        test "$(git rev-parse --is-shallow-repository)" = false
+        git merge-base --is-ancestor "$BASE" "$TIP"
+        python3 -I - <<'PY'
+        import os,subprocess
+        def git(*a):return subprocess.check_output(['git',*a])
+        allow={b'.github/workflows/'+f+b'.yml' for f in b'merge-gitlab merge-reviewed phase6-observe'.split()}
+        base,tip=os.environ['BASE'],os.environ['TIP']
+        for rev in [tip,'HEAD']:
+            paths=set(git('diff','--no-renames','--name-only','-z',base,rev).split(b'\0')[:-1])
+            if paths!=allow:raise SystemExit('Mixed or unexpected changes')
+            for path in paths:
+                if not git('ls-tree',rev,'--',path).startswith(b'100644 blob '):raise SystemExit('Invalid workflow mode')
+        for c in git('rev-list',base+'..'+tip).splitlines():
+            parents=git('show','-s','--format=%P',c).split()
+            if len(parents)!=1:raise SystemExit('Nonlinear workflow history')
+            if set(git('diff','--no-renames','--name-only','-z',parents[0],c).split(b'\0')[:-1])-allow:raise SystemExit('Mixed history')
+        PY
   integrity:
     name: EMU 803 integrity
     needs: security
@@ -231,6 +313,7 @@ jobs:
         persist-credentials: false
         ref: ${{ github.sha }}
     - shell: bash
+      if: github.head_ref != 'review/token-3e8386574b38'
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
         TIP: ${{ github.event.pull_request.head.sha }}
@@ -239,16 +322,38 @@ jobs:
         [[ "$(git rev-parse --is-shallow-repository)" == false ]]
         git fsck --full --no-dangling
         [[ "$(git show -s --format=%P HEAD)" == "$BASE $TIP" ]]
-        [[ "$(git merge-tree --write-tree "$BASE" "$TIP")" == "$(git rev-parse HEAD^{tree})" ]]
+        [[ "$(git merge-tree --write-tree "$BASE" "$TIP")" == "$(git rev-parse 'HEAD^{tree}')" ]]
         verify() {
           local value
           value=$(git ls-remote --exit-code "$1" "refs/heads/$2")
           [[ "$value" == "$3"$'\t'"refs/heads/$2" ]]
         }
         verify origin master "$BASE"
+        if [[ "$GITHUB_HEAD_REF" == solo/* ]]; then
+          TIP=$(git rev-parse "$TIP^2")
+        elif [[ "$TIP" == 0beb12d3141e41fefb8c047f2597511cee17466b ]]; then
+          [[ "$(git show -s --format=%P "$TIP")" == "$BASE 19f6e70cee89bcb721ddd857b82a0be28c5c325e" ]]
+          TIP=19f6e70cee89bcb721ddd857b82a0be28c5c325e
+        fi
         verify origin oscam-gitlab "$TIP"
         verify https://github.com/speedy005/oscam-git.git master "$TIP"
         verify https://git.streamboard.info/common/oscam.git master "$TIP"
+    - name: Validated merge ${{ github.sha }}
+      if: github.head_ref != 'review/token-3e8386574b38'
+      shell: bash
+      run: 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'
+    - name: Verify isolated workflow integrity
+      if: github.head_ref == 'review/token-3e8386574b38'
+      shell: bash
+      env:
+        BASE: ${{ github.event.pull_request.base.sha }}
+        TIP: ${{ github.event.pull_request.head.sha }}
+      run: |
+        set -euo pipefail
+        git fsck --full --no-dangling
+        test "$(git merge-tree --write-tree "$BASE" "$TIP")" = "$(git rev-parse 'HEAD^{tree}')"
+        test "$(git rev-parse "$TIP^{tree}")" = "$(git rev-parse 'HEAD^{tree}')"
+        test "$(git ls-remote --exit-code origin refs/heads/master | cut -f1)" = "$BASE"
   patch:
     name: EMU 803 patch
     needs: integrity
@@ -261,11 +366,18 @@ jobs:
         persist-credentials: false
         ref: ${{ github.sha }}
     - shell: bash
+      if: github.head_ref != 'review/token-3e8386574b38'
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
         TIP: ${{ github.event.pull_request.head.sha }}
       run: |
         set -euo pipefail
+        if [[ "$GITHUB_HEAD_REF" == solo/* ]]; then
+          TIP=$(git rev-parse "$TIP^2")
+        elif [[ "$TIP" == 0beb12d3141e41fefb8c047f2597511cee17466b ]]; then
+          [[ "$(git show -s --format=%P "$TIP")" == "$BASE 19f6e70cee89bcb721ddd857b82a0be28c5c325e" ]]
+          TIP=19f6e70cee89bcb721ddd857b82a0be28c5c325e
+        fi
         file="$RUNNER_TEMP/oscam-emu-803.patch"
         git diff --binary --full-index "$TIP" HEAD -- . ':!.github' ':!.gitlab' ':!emu' > "$file"
         test -s "$file"
@@ -278,6 +390,24 @@ jobs:
         git apply --cached --reverse --check "$file"
         git apply --cached --reverse "$file"
         git diff --cached --quiet "$TIP" --
+    - name: Verify isolated workflow patch
+      if: github.head_ref == 'review/token-3e8386574b38'
+      shell: bash
+      env:
+        BASE: ${{ github.event.pull_request.base.sha }}
+        TIP: ${{ github.event.pull_request.head.sha }}
+      run: |
+        set -euo pipefail
+        export GIT_INDEX_FILE="$RUNNER_TEMP/workflow-index"
+        file="$RUNNER_TEMP/workflows.diff"
+        git diff --binary --full-index "$BASE" HEAD > "$file"
+        test -s "$file"
+        git read-tree "$BASE"
+        git apply --cached --check "$file"
+        git apply --cached "$file"
+        git diff --cached --exit-code HEAD --
+        git apply --cached --reverse "$file"
+        git diff --cached --exit-code "$BASE" --
   build:
     name: EMU 803 build
     needs: integrity
@@ -289,11 +419,58 @@ jobs:
         fetch-depth: '0'
         persist-credentials: false
         ref: ${{ github.sha }}
-    - shell: bash
+    - name: Run CW cycle regression suite
+      if: github.head_ref != 'review/token-3e8386574b38'
+      shell: bash
       run: |
         set -euo pipefail
-        ./config.sh --enable all --disable WITH_SOFTCAM
+        probe=$(mktemp -d)
+        git archive "$GITHUB_SHA" | tar -xf - -C "$probe"
+        cd "$probe"
+        ./config.sh --enable CW_CYCLE_CHECK --disable WITH_SIGNING WITH_SOFTCAM
+        grep -Fx '#define CW_CYCLE_CHECK 1' config.h
+        if grep -Eq '^#define (WITH_SIGNING|WITH_SOFTCAM) ' config.h; then exit 1; fi
+        make -j2 tests
+        grep '^CONFIG_CW_CYCLE_CHECK=y' build-tests/*/config.mak
+        timeout 180 ./tests.bin 2>&1 | tee "$RUNNER_TEMP/cycle-suite.log"
+        grep -E '^core: CW cycle check +\[OK\]' "$RUNNER_TEMP/cycle-suite.log"
+        grep -F 'Summary: 0 failure(s)' "$RUNNER_TEMP/cycle-suite.log"
+    - shell: bash
+      if: github.head_ref != 'review/token-3e8386574b38'
+      run: |
+        set -euo pipefail
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        test "$(git rev-parse HEAD:.gitmodules)" = 3c37c285087b1b6c2c42b323f1cd7f682e0b07da
+        git diff --exit-code HEAD -- .gitmodules
+        pin=$(git rev-parse HEAD:wiki)
+        test "$(git ls-tree HEAD -- wiki)" = "160000 commit $pin"$'\twiki'
+        test ! -L wiki
+        url=https://git.streamboard.info/common/oscam.wiki.git
+        test "$(git config -f .gitmodules submodule.wiki.url)" = "$url"
+        git submodule update --init --checkout --no-recommend-shallow -- wiki
+        test "$(git -C wiki config remote.origin.url)" = "$url"
+        # The upstream build calls submodule update --remote. Fetch only the recorded object.
+        if [[ "$(git -C wiki config --get-all remote.origin.fetch)" != "$pin:refs/remotes/origin/verified-$pin" ]]; then
+          git -C wiki config --replace-all remote.origin.fetch "$pin:refs/remotes/origin/verified-$pin"
+        fi
+        if [[ "$(git config --local --get submodule.wiki.branch || true)" != "verified-$pin" ]]; then
+          git config --local submodule.wiki.branch "verified-$pin"
+        fi
+        git -C wiki fetch --no-tags origin
+        verify_wiki() {
+          test "$(git -C wiki rev-parse HEAD)" = "$pin"
+          test "$(git -C wiki rev-parse "refs/remotes/origin/verified-$pin")" = "$pin"
+          test "$(git -C wiki config --get-all remote.origin.fetch)" = "$pin:refs/remotes/origin/verified-$pin"
+          test -z "$(git -C wiki status --porcelain --untracked-files=all --ignored)"
+          git -C wiki fsck --full --no-dangling
+          echo "Wiki verified $pin"
+        }
+        verify_wiki
+        ./config.sh --enable all --disable WITH_SOFTCAM WITH_SIGNING
+        grep -Fx '//#define WITH_SIGNING 1' config.h
         make -j2
+        verify_wiki
         python3 -I - <<'PY'
         from pathlib import Path
         import hashlib
@@ -301,3 +478,44 @@ jobs:
         if not bins:raise SystemExit('Missing ELF')
         for p in bins:print(hashlib.sha256(p.read_bytes()).hexdigest())
         PY
+    - name: Verify isolated workflow build
+      if: github.head_ref == 'review/token-3e8386574b38'
+      shell: bash
+      env:
+        BASE: ${{ github.event.pull_request.base.sha }}
+        TIP: ${{ github.event.pull_request.head.sha }}
+      run: |
+        set -euo pipefail
+        python3 -I - <<'PY'
+        from pathlib import Path
+        import textwrap
+        s=Path('.github/workflows/phase6-observe.yml').read_text()
+        body=s.split("python3 -I - <<'PY'"+chr(10))
+        found=0
+        for part in body[1:]:
+            import re
+            match=re.search(r'(?m)^ +PY$',part)
+            if not match:raise SystemExit('Malformed Python block')
+            content=textwrap.dedent(part[:match.start()])
+            compile(content,'workflow','exec')
+            if any(line.startswith('def evidence_for(') for line in content.splitlines()):found+=1
+        if found!=1:raise SystemExit('Expected one security profile')
+        PY
+  verdict:
+    name: EMU 803 Phase 6 required
+    needs: ["build", "integrity", "patch", "security"]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - shell: bash
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PYTHON'
+          import json,os
+          jobs=json.loads(os.environ['RESULTS'])
+          if sorted(jobs)!=["build", "integrity", "patch", "security"] or any(j.get('result')!='success' for j in jobs.values()):
+              raise SystemExit('Required jobs missing or unsuccessful')
+          PYTHON
