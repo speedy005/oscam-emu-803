@@ -69,3 +69,21 @@ jobs:
         grep -Fx '//#define WITH_SIGNING 1' config.h
         make
         verify_wiki
+  verdict:
+    name: EMU 803 ordinary build required
+    needs: ["build"]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - shell: bash
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PYTHON'
+          import json,os
+          jobs=json.loads(os.environ['RESULTS'])
+          if sorted(jobs)!=["build"] or any(j.get('result')!='success' for j in jobs.values()):
+              raise SystemExit('Required jobs missing or unsuccessful')
+          PYTHON

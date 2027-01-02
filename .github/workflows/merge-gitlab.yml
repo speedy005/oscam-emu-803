@@ -11,7 +11,7 @@ permissions:
 jobs:
   protect:
     name: Protect .github
-    if: github.repository == 'speedy005/oscam-emu-803' && (github.event.pull_request.head.ref == 'oscam-gitlab') && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.repository == 'speedy005/oscam-emu-803' && (github.event.pull_request.head.ref == 'oscam-gitlab' || (github.head_ref == 'integration/r12110-c9239eaa4da8' && github.event.pull_request.number == 12 && github.event.pull_request.head.sha == '0beb12d3141e41fefb8c047f2597511cee17466b' && github.event.pull_request.base.sha == 'd609a84f905eeebd48bdcf0c1daf7ed3383731e1')) && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -34,3 +34,21 @@ jobs:
             exit 1
           fi
           echo "GitHub configuration unchanged."
+  verdict:
+    name: EMU 803 protected paths required
+    needs: ["protect"]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - shell: bash
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PYTHON'
+          import json,os
+          jobs=json.loads(os.environ['RESULTS'])
+          if sorted(jobs)!=["protect"] or any(j.get('result')!='success' for j in jobs.values()):
+              raise SystemExit('Required jobs missing or unsuccessful')
+          PYTHON

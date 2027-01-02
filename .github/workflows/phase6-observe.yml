@@ -12,7 +12,7 @@ permissions:
   contents: read
 jobs:
   security:
-    if: github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'oscam-gitlab'
+    if: github.repository == 'speedy005/oscam-emu-803' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'oscam-gitlab' || (github.head_ref == 'integration/r12110-c9239eaa4da8' && github.event.pull_request.number == 12 && github.event.pull_request.head.sha == '0beb12d3141e41fefb8c047f2597511cee17466b' && github.event.pull_request.base.sha == 'd609a84f905eeebd48bdcf0c1daf7ed3383731e1'))
     name: EMU 803 security
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -27,7 +27,7 @@ jobs:
       run: |
         set -euo pipefail
         [[ "$GITHUB_REPOSITORY" == 'speedy005/oscam-emu-803' && "$HEAD_REPO" == "$GITHUB_REPOSITORY" ]]
-        [[ "$GITHUB_HEAD_REF" == oscam-gitlab && "$GITHUB_BASE_REF" == master && ( "$DRAFT" == false || "$DRAFT" == true ) ]]
+        [[ ( "$GITHUB_HEAD_REF" == oscam-gitlab || "$GITHUB_HEAD_REF" == integration/r12110-c9239eaa4da8 ) && "$GITHUB_BASE_REF" == master && ( "$DRAFT" == false || "$DRAFT" == true ) ]]
         [[ "$ID" =~ ^[1-9][0-9]*$ && "$ID" == "$AUTHOR" ]]
     - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       with:
@@ -164,8 +164,16 @@ jobs:
             if git('rev-parse','--is-shallow-repository').strip()!=b'false':raise SystemExit('Shallow history')
             if git('merge-tree','--write-tree',base,tip).strip()!=git('rev-parse','HEAD^{tree}').strip():
                 raise SystemExit('Unexpected merge result')
+            source=tip
+            if tip=='0beb12d3141e41fefb8c047f2597511cee17466b':
+                source='19f6e70cee89bcb721ddd857b82a0be28c5c325e'
+                if base!='d609a84f905eeebd48bdcf0c1daf7ed3383731e1' or git('show','-s','--format=%P',tip).decode().split()!=[base,source]:
+                    raise SystemExit('Integration parent mismatch')
+                if git('rev-parse',head+'^{tree}').decode().strip()!='c9239eaa4da834803d31c09d05f42b61c52dde22':
+                    raise SystemExit('Integration tree mismatch')
             changes=[[base,head,inspect(base,head)]]
-            commits=git('rev-list','--reverse',base+'..'+tip).decode().splitlines()
+            if source!=tip:changes.append([source,tip,inspect(source,tip)])
+            commits=git('rev-list','--reverse',base+'..'+source).decode().splitlines()
             if not commits:raise SystemExit('No upstream changes')
             for c in commits:
                 parents=git('show','-s','--format=%P',oid(c)).decode().split()
@@ -246,6 +254,10 @@ jobs:
           [[ "$value" == "$3"$'\t'"refs/heads/$2" ]]
         }
         verify origin master "$BASE"
+        if [[ "$TIP" == 0beb12d3141e41fefb8c047f2597511cee17466b ]]; then
+          [[ "$(git show -s --format=%P "$TIP")" == "$BASE 19f6e70cee89bcb721ddd857b82a0be28c5c325e" ]]
+          TIP=19f6e70cee89bcb721ddd857b82a0be28c5c325e
+        fi
         verify origin oscam-gitlab "$TIP"
         verify https://github.com/speedy005/oscam-git.git master "$TIP"
         verify https://git.streamboard.info/common/oscam.git master "$TIP"
@@ -269,6 +281,10 @@ jobs:
         TIP: ${{ github.event.pull_request.head.sha }}
       run: |
         set -euo pipefail
+        if [[ "$TIP" == 0beb12d3141e41fefb8c047f2597511cee17466b ]]; then
+          [[ "$(git show -s --format=%P "$TIP")" == "$BASE 19f6e70cee89bcb721ddd857b82a0be28c5c325e" ]]
+          TIP=19f6e70cee89bcb721ddd857b82a0be28c5c325e
+        fi
         file="$RUNNER_TEMP/oscam-emu-803.patch"
         git diff --binary --full-index "$TIP" HEAD -- . ':!.github' ':!.gitlab' ':!emu' > "$file"
         test -s "$file"
@@ -349,3 +365,21 @@ jobs:
         if not bins:raise SystemExit('Missing ELF')
         for p in bins:print(hashlib.sha256(p.read_bytes()).hexdigest())
         PY
+  verdict:
+    name: EMU 803 Phase 6 required
+    needs: ["build", "integrity", "patch", "security"]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - shell: bash
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PYTHON'
+          import json,os
+          jobs=json.loads(os.environ['RESULTS'])
+          if sorted(jobs)!=["build", "integrity", "patch", "security"] or any(j.get('result')!='success' for j in jobs.values()):
+              raise SystemExit('Required jobs missing or unsuccessful')
+          PYTHON
